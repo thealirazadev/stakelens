@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 
 import anthropic
 from sqlalchemy import func, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, sessionmaker
 from web3 import Web3
 
 from app import queries
@@ -134,7 +134,7 @@ def _tool_result(session: Session, confirmations: int, block) -> dict:
 def ask(
     client: anthropic.Anthropic,
     model: str,
-    session: Session,
+    sessions: sessionmaker[Session],
     confirmations: int,
     wallet: str,
     question: str,
@@ -144,6 +144,10 @@ def ask(
 
     Token usage is added to ``answer`` after every model call, so a caller that passes its own
     Answer still knows what was spent when this raises part way through.
+
+    Each round of tool calls reads in its own short transaction. A model call can take many
+    seconds, and holding a pooled connection through it would let a handful of questions starve
+    the rest of the API.
     """
     answer = answer if answer is not None else Answer(text="")
     messages: list[dict] = [
@@ -170,12 +174,9 @@ def ask(
             calls = [block for block in response.content if block.type == "tool_use"]
             answer.tools_used.extend(call.name for call in calls)
             messages.append({"role": "assistant", "content": response.content})
-            messages.append(
-                {
-                    "role": "user",
-                    "content": [_tool_result(session, confirmations, call) for call in calls],
-                }
-            )
+            with sessions() as session:
+                results = [_tool_result(session, confirmations, call) for call in calls]
+            messages.append({"role": "user", "content": results})
             continue
 
         if response.stop_reason == "end_turn":

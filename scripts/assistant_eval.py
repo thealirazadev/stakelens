@@ -103,20 +103,19 @@ def main() -> int:
         )
     failed = 0
     for case in cases:
-        with sessions() as session:
-            try:
-                answer = assistant.ask(
-                    client,
-                    settings.assistant_model,
-                    session,
-                    settings.confirmations,
-                    case.wallet,
-                    case.question,
-                )
-            except (assistant.AssistantError, anthropic.APIError) as exc:
-                print(f"ERROR {case.name}: {exc}")
-                failed += 1
-                continue
+        try:
+            answer = assistant.ask(
+                client,
+                settings.assistant_model,
+                sessions,
+                settings.confirmations,
+                case.wallet,
+                case.question,
+            )
+        except (assistant.AssistantError, anthropic.APIError) as exc:
+            print(f"ERROR {case.name}: {exc}")
+            failed += 1
+            continue
         ok = case.passes(answer)
         failed += not ok
         print(f"{'PASS' if ok else 'FAIL'} {case.name} {answer.tools_used}\n     {answer.text}")

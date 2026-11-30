@@ -94,9 +94,14 @@ def create_app(
 
     Db = Annotated[Session, Depends(db)]
 
-    def signed_in_wallet(session: Db, authorization: Annotated[str | None, Header()] = None) -> str:
+    def signed_in_wallet(authorization: Annotated[str | None, Header()] = None) -> str:
         scheme, _, token = (authorization or "").partition(" ")
-        wallet = auth.wallet_for_token(session, token) if scheme.lower() == "bearer" else None
+        wallet = None
+        if scheme.lower() == "bearer":
+            # Its own short session: a request-scoped one would keep its connection checked out
+            # until the response is sent, including through the assistant's model calls.
+            with sessions() as session:
+                wallet = auth.wallet_for_token(session, token)
         if wallet is None:
             raise HTTPException(401, "sign in required")
         return wallet
@@ -171,7 +176,7 @@ def create_app(
         return queries.wallet_position(session, wallet, settings.confirmations)
 
     @app.post("/assistant/ask")
-    def assistant_ask(body: AskRequest, wallet: Wallet, session: Db) -> dict:
+    def assistant_ask(body: AskRequest, wallet: Wallet) -> dict:
         if anthropic_client is None:
             raise HTTPException(503, "assistant is not configured: ANTHROPIC_API_KEY is not set")
         # The reservation and the usage record get their own transactions: the reservation must
@@ -190,7 +195,7 @@ def create_app(
             assistant.ask(
                 anthropic_client,
                 settings.assistant_model,
-                session,
+                sessions,
                 settings.confirmations,
                 wallet,
                 body.question,

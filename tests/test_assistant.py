@@ -50,6 +50,7 @@ class StubApi:
     def __init__(self, responses: list[dict]) -> None:
         self.responses = list(responses)
         self.requests: list[dict] = []
+        self.on_request = lambda: None
         stub = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -58,6 +59,7 @@ class StubApi:
                 stub.requests.append(
                     {"body": json.loads(self.rfile.read(length)), "headers": dict(self.headers)}
                 )
+                stub.on_request()
                 payload = json.dumps(stub.responses.pop(0)).encode()
                 self.send_response(200)
                 self.send_header("content-type", "application/json")
@@ -100,8 +102,7 @@ def indexed(sessions):
 
 
 def run(stub: StubApi, sessions, question: str = "How much is staked?"):
-    with sessions.begin() as session:
-        return assistant.ask(stub.client, "claude-opus-5-5", session, 3, ALICE, question)
+    return assistant.ask(stub.client, "claude-opus-5-5", sessions, 3, ALICE, question)
 
 
 def test_tool_result_is_sent_back_and_final_text_returned(stub_api, indexed):
@@ -235,8 +236,8 @@ def test_usage_is_kept_when_the_loop_fails_part_way(stub_api, indexed):
     )
     answer = assistant.Answer(text="")
 
-    with pytest.raises(assistant.AssistantError), indexed.begin() as session:
-        assistant.ask(stub.client, "claude-opus-5-5", session, 3, ALICE, "q", answer)
+    with pytest.raises(assistant.AssistantError):
+        assistant.ask(stub.client, "claude-opus-5-5", indexed, 3, ALICE, "q", answer)
 
     assert (answer.input_tokens, answer.output_tokens) == (20, 10)
     assert answer.tools_used == ["get_vault_stats"]
@@ -301,3 +302,18 @@ def test_limit_is_per_wallet(sessions):
         assert assistant.reserve_call(session, ALICE, "claude-opus-5-5", 1) is not None
         assert assistant.reserve_call(session, WALLET.address, "claude-opus-5-5", 1) is not None
         assert assistant.reserve_call(session, ALICE, "claude-opus-5-5", 1) is None
+
+
+def test_no_database_connection_is_held_while_the_model_works(stub_api, engine, sessions, settings):
+    stub = stub_api(
+        message("tool_use", [tool_call("get_vault_stats", {})]),
+        message("end_turn", [text("done")]),
+    )
+    client, headers = authed_client(engine, settings, stub.client)
+    checked_out: list[int] = []
+    stub.on_request = lambda: checked_out.append(engine.pool.checkedout())
+
+    response = client.post("/assistant/ask", json={"question": "a"}, headers=headers)
+
+    assert response.status_code == 200
+    assert checked_out == [0, 0]
