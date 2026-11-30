@@ -7,6 +7,9 @@ previous block.
 Two modes: blocks too old to reorg (deeper than max_reorg_depth) are fetched in large log ranges,
 which is far cheaper when catching up. Blocks near the head are processed one at a time, because
 that is where forks need to be caught.
+
+Only the hashes of the last max_reorg_depth blocks are kept. A rollback never walks further back
+than that, so older hashes would never be read again and the table would grow with the chain.
 """
 
 import logging
@@ -42,6 +45,7 @@ class SyncResult:
     blocks: int = 0
     events: int = 0
     reorgs: int = 0
+    pruned: int = 0
 
 
 class Indexer:
@@ -103,7 +107,24 @@ class Indexer:
                 self._store_block(session, state, block)
                 result.events += len(events)
                 result.blocks += 1
+
+        if result.blocks:
+            result.pruned = self._prune()
         return result
+
+    def _prune(self) -> int:
+        """Deletes stored block hashes too deep for any rollback to look at again.
+
+        _find_common_ancestor stops at max_reorg_depth below the tip, so the oldest hash it can
+        read is at last_block - max_reorg_depth. That one and everything above it are kept.
+        """
+        with self._sessions.begin() as session:
+            last_block = session.scalar(select(IndexerState.last_block))
+            if last_block is None:
+                return 0
+            return session.execute(
+                delete(IndexedBlock).where(IndexedBlock.number < last_block - self._max_reorg_depth)
+            ).rowcount
 
     def _state(self, session: Session) -> IndexerState:
         state = session.scalar(select(IndexerState).with_for_update())

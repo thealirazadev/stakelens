@@ -23,7 +23,10 @@ Wei = Numeric(78, 0)
 
 
 class IndexedBlock(Base):
-    """The canonical chain as this indexer last saw it. Parent hashes are how forks are detected."""
+    """The canonical chain as this indexer last saw it. Parent hashes are how forks are detected.
+
+    Only the last max_reorg_depth blocks are kept: the indexer prunes older rows as it goes.
+    """
 
     __tablename__ = "indexed_blocks"
 
