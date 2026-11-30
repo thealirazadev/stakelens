@@ -66,23 +66,40 @@ class LocalKeySigner:
         return signed.raw_transaction.to_0x_hex(), signed.hash.to_0x_hex()
 
 
+class IdempotencyConflict(ValueError):
+    """The key was already used for a different transaction."""
+
+
 def enqueue(
     session: Session, key: str, sender: str, to_address: str, data: str, value: int = 0
 ) -> OutboundTx:
-    """Asking twice with the same key returns the original request and sends nothing new."""
+    """Asking twice with the same key returns the original request and sends nothing new.
+
+    Reusing a key for a different transaction raises IdempotencyConflict instead. Returning the
+    original would tell the caller their new request was queued when it never will be.
+    """
+    request = {
+        "sender": Web3.to_checksum_address(sender),
+        "to_address": Web3.to_checksum_address(to_address),
+        "data": data.lower(),
+        "value": Decimal(value),
+    }
     session.execute(
         insert(OutboundTx)
-        .values(
-            idempotency_key=key,
-            sender=sender,
-            to_address=Web3.to_checksum_address(to_address),
-            data=data,
-            value=Decimal(value),
-            status="queued",
-        )
+        .values(idempotency_key=key, status="queued", **request)
         .on_conflict_do_nothing(index_elements=["idempotency_key"])
     )
-    return session.scalar(select(OutboundTx).where(OutboundTx.idempotency_key == key))
+    tx = session.scalar(select(OutboundTx).where(OutboundTx.idempotency_key == key))
+    stored = {
+        "sender": tx.sender,
+        "to_address": tx.to_address,
+        "data": tx.data.lower(),
+        "value": Decimal(tx.value),
+    }
+    if stored != request:
+        changed = ", ".join(name for name in request if request[name] != stored[name])
+        raise IdempotencyConflict(f"key {key!r} was already used with a different {changed}")
+    return tx
 
 
 class TxWorker:
