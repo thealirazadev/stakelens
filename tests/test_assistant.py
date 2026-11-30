@@ -5,6 +5,7 @@ This checks what is sent and how the tool loop reacts. It says nothing about ans
 
 import json
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -51,6 +52,7 @@ class StubApi:
         self.responses = list(responses)
         self.requests: list[dict] = []
         self.on_request = lambda: None
+        self.delay_seconds = 0.0
         stub = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -60,6 +62,7 @@ class StubApi:
                     {"body": json.loads(self.rfile.read(length)), "headers": dict(self.headers)}
                 )
                 stub.on_request()
+                time.sleep(stub.delay_seconds)
                 payload = json.dumps(stub.responses.pop(0)).encode()
                 self.send_response(200)
                 self.send_header("content-type", "application/json")
@@ -317,3 +320,23 @@ def test_no_database_connection_is_held_while_the_model_works(stub_api, engine, 
 
     assert response.status_code == 200
     assert checked_out == [0, 0]
+
+
+def test_slow_model_times_out_with_the_configured_limit(
+    stub_api, engine, sessions, settings, monkeypatch
+):
+    stub = stub_api(*[message("end_turn", [text("late")]) for _ in range(3)])
+    stub.delay_seconds = 2.0
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", f"http://127.0.0.1:{stub.server.server_port}")
+    settings.anthropic_api_key = "test"
+    settings.assistant_timeout_seconds = 0.2
+    client, headers = authed_client(engine, settings, None)
+
+    started = time.monotonic()
+    response = client.post("/assistant/ask", json={"question": "a"}, headers=headers)
+
+    assert response.status_code == 504
+    # Three tries (the SDK retries a timeout twice) at 0.2s each plus backoff, not ten minutes.
+    assert time.monotonic() - started < 6
+    with sessions() as session:
+        assert session.scalar(select(AssistantCall.outcome)) == "failed"

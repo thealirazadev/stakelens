@@ -40,6 +40,8 @@ class Settings(BaseSettings):
     anthropic_api_key: str = ""
     assistant_model: str = "claude-opus-5-5"
     assistant_hourly_limit: int = 20
+    # Per model request. The SDK default is ten minutes, and the tool loop can make several.
+    assistant_timeout_seconds: float = 60.0
 
     @property
     def rpc_urls(self) -> list[str]:

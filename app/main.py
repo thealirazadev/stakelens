@@ -83,7 +83,9 @@ def create_app(
     engine = engine or make_engine(settings.database_url)
     sessions = make_session_factory(engine)
     if anthropic_client is None and settings.anthropic_api_key:
-        anthropic_client = anthropic.Anthropic(api_key=settings.anthropic_api_key)
+        anthropic_client = anthropic.Anthropic(
+            api_key=settings.anthropic_api_key, timeout=settings.assistant_timeout_seconds
+        )
 
     app = FastAPI(title="stakelens", version="0.1.0")
     cache = ShortCache(settings.aggregate_cache_seconds)
@@ -204,6 +206,8 @@ def create_app(
             outcome = "answered"
         except anthropic.RateLimitError as exc:
             raise HTTPException(503, "the model is rate limited, try again shortly") from exc
+        except anthropic.APITimeoutError as exc:
+            raise HTTPException(504, "the model took too long to answer") from exc
         except (anthropic.APIStatusError, anthropic.APIConnectionError) as exc:
             log.warning("anthropic call failed: %s", exc)
             raise HTTPException(502, "the model could not be reached") from exc

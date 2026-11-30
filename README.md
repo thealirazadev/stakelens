@@ -52,7 +52,7 @@ StakingVault.sol  --events-->  indexer  --writes-->  Postgres  <--reads--  FastA
 
 **The server writes the sign-in message.** It stores the exact text the wallet signs and recovers the signer from that copy, so no client-supplied message is ever parsed. A failed attempt still uses up the nonce. Anyone can ask for a challenge, so expired challenges and sessions are deleted as new ones are made and the tables only hold live rows.
 
-**The assistant doesn't do arithmetic.** Every figure comes from a tool backed by the same queries as the API. The tool loop is capped, questions are limited per wallet per hour, and token usage is recorded for each call.
+**The assistant doesn't do arithmetic.** Every figure comes from a tool backed by the same queries as the API. The tool loop is capped and each model request times out after `ASSISTANT_TIMEOUT_SECONDS`. Questions are limited per wallet per hour: a question claims its slot before the model is called, so concurrent requests can't overshoot the limit, and one that fails still counts. Token usage is recorded for every question, answered or not, and no database connection is held while the model works.
 
 **Principal is ring-fenced from rewards.** Rewards are paid only from tokens above `totalStaked`, so `unstake` still works if the reward pool runs dry. An invariant test checks that staked principal stays fully backed.
 
