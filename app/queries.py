@@ -1,13 +1,15 @@
 """Read side, shared by the HTTP API and the assistant's tools so both report the same numbers."""
 
+import re
 from decimal import Decimal
 
-from sqlalchemy import case, func, select
+from sqlalchemy import case, func, select, tuple_
 from sqlalchemy.orm import Session
 
 from app.models import IndexerState, Reconciliation, Reorg, VaultEvent
 
 TOKEN_DECIMALS = 18
+_CURSOR = re.compile(r"([0-9]+):([0-9]+)")
 
 _stake_delta = case(
     (VaultEvent.name == "Staked", VaultEvent.amount),
@@ -101,13 +103,33 @@ def wallet_position(session: Session, wallet: str, confirmations: int) -> dict:
     }
 
 
+def event_cursor(block_number: int, log_index: int) -> str:
+    """Where an event sits on the chain. Pass it back as `before` to get the next page."""
+    return f"{block_number}:{log_index}"
+
+
+def parse_event_cursor(cursor: str) -> tuple[int, int]:
+    match = _CURSOR.fullmatch(cursor)
+    if match is None:
+        raise ValueError("cursor must look like <block_number>:<log_index>")
+    return int(match[1]), int(match[2])
+
+
 def recent_events(
-    session: Session, confirmations: int, limit: int = 50, wallet: str | None = None
+    session: Session,
+    confirmations: int,
+    limit: int = 50,
+    wallet: str | None = None,
+    before: tuple[int, int] | None = None,
 ) -> list[dict]:
+    """Newest first. `before` continues after a page by chain position rather than by offset, so
+    events indexed in the meantime neither shift the next page nor show up twice."""
     head, _ = _chain_position(session)
     query = select(VaultEvent).order_by(VaultEvent.block_number.desc(), VaultEvent.log_index.desc())
     if wallet is not None:
         query = query.where(VaultEvent.wallet == wallet)
+    if before is not None:
+        query = query.where(tuple_(VaultEvent.block_number, VaultEvent.log_index) < tuple_(*before))
     rows = session.scalars(query.limit(limit)).all()
 
     events = []
@@ -119,10 +141,12 @@ def recent_events(
                 "wallet": row.wallet,
                 "amount": _amount(row.amount),
                 "block_number": row.block_number,
+                "log_index": row.log_index,
                 "block_time": row.block_time.isoformat(),
                 "tx_hash": row.tx_hash,
                 "confirmations": depth,
                 "status": "confirmed" if depth >= confirmations else "pending",
+                "cursor": event_cursor(row.block_number, row.log_index),
             }
         )
     return events
