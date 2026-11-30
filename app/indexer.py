@@ -11,6 +11,7 @@ that is where forks need to be caught.
 
 import logging
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from decimal import Decimal
 
@@ -23,7 +24,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from app.chain import BlockRef, ChainEvent, ChainReader, RangeTooLarge, RpcUnavailable, Web3Chain
 from app.config import get_settings
 from app.db import make_engine, make_session_factory
-from app.metrics import BLOCKS_INDEXED, EVENTS_INDEXED, REORGS, SYNC_SECONDS
+from app.metrics import BLOCKS_INDEXED, EVENTS_INDEXED, RECONCILE_ERRORS, REORGS, SYNC_SECONDS
 from app.models import IndexedBlock, IndexerState, Reorg, VaultEvent
 from app.reconcile import reconcile
 
@@ -237,6 +238,75 @@ class Indexer:
         raise DeepReorgError(f"no common ancestor within {self._max_reorg_depth} blocks of {tip}")
 
 
+class MainLoop:
+    """One pass of the indexer process at a time, so the loop can be driven step by step in tests.
+
+    The reconciliation check is a separate concern from indexing. If it fails, for example because
+    the node cannot serve contract state at an older block while the indexer catches up, that is
+    logged and counted and the check waits for its next slot. It never puts indexing into backoff.
+    """
+
+    def __init__(
+        self,
+        sessions: sessionmaker[Session],
+        indexer: Indexer,
+        chain: ChainReader,
+        poll_seconds: float,
+        reconcile_seconds: float,
+        confirmations: int,
+        start_block: int,
+        clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self._sessions = sessions
+        self._indexer = indexer
+        self._chain = chain
+        self._poll_seconds = poll_seconds
+        self._reconcile_seconds = reconcile_seconds
+        self._confirmations = confirmations
+        self._start_block = start_block
+        self._clock = clock
+        self._sleep = sleep
+        self._backoff = poll_seconds
+        self._next_reconcile = clock() + reconcile_seconds
+
+    def step(self) -> None:
+        try:
+            result = self._indexer.sync_once()
+        except RpcUnavailable as exc:
+            log.warning("%s, retrying in %.1fs", exc, self._backoff)
+            self._sleep(self._backoff)
+            self._backoff = min(self._backoff * 2, MAX_BACKOFF_SECONDS)
+            return
+        self._backoff = self._poll_seconds
+
+        if self._clock() >= self._next_reconcile:
+            self._reconcile()
+            self._next_reconcile = self._clock() + self._reconcile_seconds
+
+        if result.blocks or result.reorgs:
+            log.info(
+                "indexed %d blocks, %d events, %d reorgs",
+                result.blocks,
+                result.events,
+                result.reorgs,
+            )
+        else:
+            self._sleep(self._poll_seconds)
+
+    def _reconcile(self) -> None:
+        try:
+            reconcile(self._sessions, self._chain, self._confirmations, self._start_block)
+        except Exception as exc:  # Whatever went wrong, indexing must carry on.
+            RECONCILE_ERRORS.inc()
+            # Only the type: messages from the RPC layer can contain a provider URL and its key.
+            log.warning(
+                "reconciliation failed (%s), next try in %.0fs",
+                type(exc).__name__,
+                self._reconcile_seconds,
+            )
+
+
 def run_forever(
     engine: Engine,
     sessions: sessionmaker[Session],
@@ -247,8 +317,9 @@ def run_forever(
     confirmations: int,
     start_block: int,
 ) -> None:
-    backoff = poll_seconds
-    next_reconcile = time.monotonic() + reconcile_seconds
+    loop = MainLoop(
+        sessions, indexer, chain, poll_seconds, reconcile_seconds, confirmations, start_block
+    )
     # The lock is held by this connection for the life of the process, so a second indexer
     # started by mistake exits instead of racing the first one.
     with engine.connect() as lock_connection:
@@ -261,29 +332,10 @@ def run_forever(
 
         while True:
             try:
-                result = indexer.sync_once()
-                if time.monotonic() >= next_reconcile:
-                    reconcile(sessions, chain, confirmations, start_block)
-                    next_reconcile = time.monotonic() + reconcile_seconds
+                loop.step()
             except DeepReorgError:
                 log.exception("stopping: operator action required")
                 raise
-            except RpcUnavailable as exc:
-                log.warning("%s, retrying in %.1fs", exc, backoff)
-                time.sleep(backoff)
-                backoff = min(backoff * 2, MAX_BACKOFF_SECONDS)
-                continue
-
-            backoff = poll_seconds
-            if result.blocks or result.reorgs:
-                log.info(
-                    "indexed %d blocks, %d events, %d reorgs",
-                    result.blocks,
-                    result.events,
-                    result.reorgs,
-                )
-            else:
-                time.sleep(poll_seconds)
 
 
 def main() -> None:

@@ -18,6 +18,9 @@ RPC_FAILOVERS = Counter(
 BLOCKS_INDEXED = Counter("stakelens_blocks_indexed_total", "Blocks processed by the indexer")
 EVENTS_INDEXED = Counter("stakelens_events_indexed_total", "Vault events written by the indexer")
 REORGS = Counter("stakelens_reorgs_total", "Chain reorganisations rolled back")
+RECONCILE_ERRORS = Counter(
+    "stakelens_reconcile_errors_total", "Reconciliation checks that could not be completed"
+)
 SYNC_SECONDS = Histogram("stakelens_sync_seconds", "Duration of one indexer pass")
 TX_BROADCASTS = Counter("stakelens_tx_broadcasts_total", "Transactions sent to a node")
 TX_FEE_BUMPS = Counter("stakelens_tx_fee_bumps_total", "Stuck transactions replaced at higher fee")
