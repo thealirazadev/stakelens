@@ -18,6 +18,8 @@ from app.models import AssistantCall
 MAX_TURNS = 6
 MAX_LIST_LIMIT = 50
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
+# First key of the per-wallet advisory lock that serialises the hourly limit check.
+RATE_LIMIT_LOCK_NAMESPACE = 7_201_457
 
 SYSTEM_PROMPT = """You answer questions about one staking vault for its users.
 
@@ -136,8 +138,14 @@ def ask(
     confirmations: int,
     wallet: str,
     question: str,
+    answer: Answer | None = None,
 ) -> Answer:
-    answer = Answer(text="")
+    """Runs the tool loop until the model answers.
+
+    Token usage is added to ``answer`` after every model call, so a caller that passes its own
+    Answer still knows what was spent when this raises part way through.
+    """
+    answer = answer if answer is not None else Answer(text="")
     messages: list[dict] = [
         {"role": "user", "content": f"The signed-in wallet is {wallet}.\n\n{question}"}
     ]
@@ -189,13 +197,35 @@ def calls_in_last_hour(session: Session, wallet: str) -> int:
     )
 
 
-def record_call(session: Session, wallet: str, model: str, answer: Answer) -> None:
-    session.add(
-        AssistantCall(
-            wallet=wallet,
-            model=model,
-            input_tokens=answer.input_tokens,
-            output_tokens=answer.output_tokens,
-            tool_calls=len(answer.tools_used),
-        )
+def reserve_call(session: Session, wallet: str, model: str, hourly_limit: int) -> int | None:
+    """Claims one of the wallet's hourly questions before the model is called.
+
+    Returns the call's id, or None when the limit is used up. The check and the insert run under a
+    per-wallet lock held until the caller commits, so concurrent questions cannot all see the same
+    count and overshoot the limit. Commit straight away so the lock is not held during the call.
+    """
+    session.execute(
+        select(func.pg_advisory_xact_lock(RATE_LIMIT_LOCK_NAMESPACE, func.hashtext(wallet)))
     )
+    if calls_in_last_hour(session, wallet) >= hourly_limit:
+        return None
+    call = AssistantCall(
+        wallet=wallet,
+        model=model,
+        input_tokens=0,
+        output_tokens=0,
+        tool_calls=0,
+        outcome="pending",
+    )
+    session.add(call)
+    session.flush()
+    return call.id
+
+
+def finish_call(session: Session, call_id: int, answer: Answer, outcome: str) -> None:
+    """Records what a reserved call spent, whether or not it produced an answer."""
+    call = session.get(AssistantCall, call_id)
+    call.input_tokens = answer.input_tokens
+    call.output_tokens = answer.output_tokens
+    call.tool_calls = len(answer.tools_used)
+    call.outcome = outcome

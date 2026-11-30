@@ -5,6 +5,7 @@ This checks what is sent and how the tool loop reacts. It says nothing about ans
 
 import json
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import anthropic
@@ -12,10 +13,12 @@ import pytest
 from eth_account import Account
 from eth_account.messages import encode_defunct
 from fastapi.testclient import TestClient
+from sqlalchemy import select
 
 from app import assistant
 from app.indexer import Indexer
 from app.main import create_app
+from app.models import AssistantCall
 from tests.fakes import ALICE, FakeChain
 
 E18 = 10**18
@@ -223,3 +226,78 @@ def test_ask_endpoint_reports_missing_api_key(engine, sessions, settings):
     response = client.post("/assistant/ask", json={"question": "a"}, headers=headers)
 
     assert response.status_code == 503
+
+
+def test_usage_is_kept_when_the_loop_fails_part_way(stub_api, indexed):
+    stub = stub_api(
+        message("tool_use", [tool_call("get_vault_stats", {})]),
+        message("refusal", []),
+    )
+    answer = assistant.Answer(text="")
+
+    with pytest.raises(assistant.AssistantError), indexed.begin() as session:
+        assistant.ask(stub.client, "claude-opus-5-5", session, 3, ALICE, "q", answer)
+
+    assert (answer.input_tokens, answer.output_tokens) == (20, 10)
+    assert answer.tools_used == ["get_vault_stats"]
+
+
+def test_failed_question_is_recorded_and_counts_towards_the_limit(
+    stub_api, engine, sessions, settings
+):
+    settings.assistant_hourly_limit = 2
+    stub = stub_api(
+        message("tool_use", [tool_call("get_vault_stats", {})]),
+        message("refusal", []),
+        message("end_turn", [text("second")]),
+    )
+    client, headers = authed_client(engine, settings, stub.client)
+
+    failed = client.post("/assistant/ask", json={"question": "a"}, headers=headers)
+    answered = client.post("/assistant/ask", json={"question": "b"}, headers=headers)
+    refused = client.post("/assistant/ask", json={"question": "c"}, headers=headers)
+
+    assert failed.status_code == 502
+    assert answered.status_code == 200
+    assert refused.status_code == 429
+    assert len(stub.requests) == 3
+    with sessions() as session:
+        calls = session.scalars(select(AssistantCall).order_by(AssistantCall.id)).all()
+    assert [(c.outcome, c.input_tokens, c.output_tokens, c.tool_calls) for c in calls] == [
+        ("failed", 20, 10, 1),
+        ("answered", 10, 5, 0),
+    ]
+
+
+def test_unreachable_model_is_recorded_as_failed(engine, sessions, settings):
+    unreachable = anthropic.Anthropic(api_key="test", base_url="http://127.0.0.1:9", max_retries=0)
+    client, headers = authed_client(engine, settings, unreachable)
+
+    response = client.post("/assistant/ask", json={"question": "a"}, headers=headers)
+
+    assert response.status_code == 502
+    with sessions() as session:
+        call = session.scalar(select(AssistantCall))
+    assert (call.outcome, call.input_tokens) == ("failed", 0)
+
+
+def test_concurrent_reservations_never_exceed_the_limit(sessions):
+    limit = 3
+
+    def reserve(_: int) -> int | None:
+        with sessions.begin() as session:
+            return assistant.reserve_call(session, ALICE, "claude-opus-5-5", limit)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        reserved = [call_id for call_id in pool.map(reserve, range(16)) if call_id is not None]
+
+    assert len(reserved) == limit
+    with sessions() as session:
+        assert assistant.calls_in_last_hour(session, ALICE) == limit
+
+
+def test_limit_is_per_wallet(sessions):
+    with sessions.begin() as session:
+        assert assistant.reserve_call(session, ALICE, "claude-opus-5-5", 1) is not None
+        assert assistant.reserve_call(session, WALLET.address, "claude-opus-5-5", 1) is not None
+        assert assistant.reserve_call(session, ALICE, "claude-opus-5-5", 1) is None

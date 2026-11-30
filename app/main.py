@@ -174,17 +174,29 @@ def create_app(
     def assistant_ask(body: AskRequest, wallet: Wallet, session: Db) -> dict:
         if anthropic_client is None:
             raise HTTPException(503, "assistant is not configured: ANTHROPIC_API_KEY is not set")
-        if assistant.calls_in_last_hour(session, wallet) >= settings.assistant_hourly_limit:
+        # The reservation and the usage record get their own transactions: the reservation must
+        # be visible to concurrent requests before the model is called, and the usage must be
+        # kept even when the request itself fails.
+        with sessions.begin() as booking:
+            call_id = assistant.reserve_call(
+                booking, wallet, settings.assistant_model, settings.assistant_hourly_limit
+            )
+        if call_id is None:
             raise HTTPException(429, "hourly question limit reached for this wallet")
+
+        answer = assistant.Answer(text="")
+        outcome = "failed"
         try:
-            answer = assistant.ask(
+            assistant.ask(
                 anthropic_client,
                 settings.assistant_model,
                 session,
                 settings.confirmations,
                 wallet,
                 body.question,
+                answer,
             )
+            outcome = "answered"
         except anthropic.RateLimitError as exc:
             raise HTTPException(503, "the model is rate limited, try again shortly") from exc
         except (anthropic.APIStatusError, anthropic.APIConnectionError) as exc:
@@ -192,7 +204,9 @@ def create_app(
             raise HTTPException(502, "the model could not be reached") from exc
         except assistant.AssistantError as exc:
             raise HTTPException(502, str(exc)) from exc
-        assistant.record_call(session, wallet, settings.assistant_model, answer)
+        finally:
+            with sessions.begin() as booking:
+                assistant.finish_call(booking, call_id, answer, outcome)
         return {"answer": answer.text, "tools_used": answer.tools_used}
 
     return app

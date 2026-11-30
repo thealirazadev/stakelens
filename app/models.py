@@ -108,6 +108,9 @@ class AssistantCall(Base):
     input_tokens: Mapped[int] = mapped_column(BigInteger)
     output_tokens: Mapped[int] = mapped_column(BigInteger)
     tool_calls: Mapped[int] = mapped_column(BigInteger)
+    # pending while the model is working, then answered or failed. A failed call still counts
+    # towards the hourly limit and keeps the tokens it spent.
+    outcome: Mapped[str] = mapped_column(String(16), server_default="answered")
 
 
 class Reconciliation(Base):
