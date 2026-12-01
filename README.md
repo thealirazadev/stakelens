@@ -36,7 +36,7 @@ StakingVault.sol  --events-->  indexer  --writes-->  Postgres  <--reads--  FastA
 
 **RPC URLs are treated as secrets.** Provider URLs usually contain an API key, so endpoints are only logged by position. A test checks this.
 
-**The index is checked against the contract.** Balances are derived from events, so a missed event would otherwise go unnoticed. A background job compares totals and the largest wallets with the contract's state at the same confirmed block, and a mismatch raises an alert.
+**The index is checked against the contract.** Balances are derived from events, so a missed event would otherwise go unnoticed. A background job compares totals and the largest wallets with the contract's state at the same confirmed block, and a mismatch raises an alert. A check that can't run, for example because the node has no state for that block, is counted in `stakelens_reconcile_errors_total` and retried at the next interval without slowing indexing.
 
 **Transactions are saved before they are sent.** After a crash the worker rebroadcasts the same signed bytes, and retries and fee bumps reuse the nonce, so only one version can ever be mined. Repeating an idempotency key never sends twice. One transaction per sender is in flight until confirmed, which gives up throughput for much simpler ordering. The signing key lives only in the worker, behind an interface a KMS signer can implement.
 
