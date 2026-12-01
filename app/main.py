@@ -44,21 +44,36 @@ class AskRequest(BaseModel):
 class ShortCache:
     """Serves whole-table aggregates for a moment, since they only change when a block arrives.
 
-    The lock also means a burst of requests runs the query once rather than once each.
+    A burst of requests for one key runs the query once rather than once each: the first caller
+    computes while the others wait for its result. Each key has its own lock, so a slow query for
+    one key never holds up requests for another. The shared lock only guards the dictionaries and
+    is never held while computing.
     """
 
     def __init__(self, ttl_seconds: float) -> None:
         self._ttl = ttl_seconds
         self._lock = threading.Lock()
         self._entries: dict[str, tuple[float, object]] = {}
+        # One per key ever requested. The API's keys are a small fixed set (stats plus one per
+        # allowed limit), so this stays bounded.
+        self._key_locks: dict[str, threading.Lock] = {}
 
     def get(self, key: str, compute: Callable[[], object]) -> object:
         with self._lock:
             entry = self._entries.get(key)
             if entry is not None and time.monotonic() < entry[0]:
                 return entry[1]
+            key_lock = self._key_locks.setdefault(key, threading.Lock())
+
+        with key_lock:
+            # Another caller may have filled the entry while this one waited for the key.
+            with self._lock:
+                entry = self._entries.get(key)
+            if entry is not None and time.monotonic() < entry[0]:
+                return entry[1]
             value = compute()
-            self._entries[key] = (time.monotonic() + self._ttl, value)
+            with self._lock:
+                self._entries[key] = (time.monotonic() + self._ttl, value)
             return value
 
 
