@@ -34,6 +34,8 @@ StakingVault.sol  --events-->  indexer  --writes-->  Postgres  <--reads--  FastA
 
 **History is cheap, the head is careful.** Blocks too old to reorg are fetched in log ranges, and the range shrinks automatically to fit the provider's limit. Blocks near the head go one at a time. See [the numbers](docs/benchmarks.md).
 
+**A refusal is not an outage.** An endpoint that can't be reached or answers with an HTTP error is rested for a minute while traffic goes to the next one. A node that answers with a JSON-RPC error is up, for example asked for a block a reorg just removed or for state it has pruned, so only that call moves on. It is rested only after three refusals in a row, or at once for a rate limit. A provider that rate limits with `Retry-After` is not called again before then, even as a last resort.
+
 **RPC URLs are treated as secrets.** Provider URLs usually contain an API key, so endpoints are only logged by position. A test checks this.
 
 **The index is checked against the contract.** Balances are derived from events, so a missed event would otherwise go unnoticed. A background job compares totals and the largest wallets with the contract's state at the same confirmed block, and a mismatch raises an alert. A check that can't run, for example because the node has no state for that block, is counted in `stakelens_reconcile_errors_total` and retried at the next interval without slowing indexing.
