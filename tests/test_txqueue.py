@@ -7,7 +7,7 @@ from sqlalchemy import func, select
 from app import txqueue
 from app.chain import Endpoints
 from app.models import OutboundTx, TxAttempt
-from app.txqueue import GWEI, LocalKeySigner, TxWorker, enqueue
+from app.txqueue import GWEI, IdempotencyConflict, LocalKeySigner, TxWorker, enqueue
 from app.txworker import transfer_calldata
 from scripts.deploy import ANVIL_DEPLOYER_KEY, E18
 from tests.conftest import RPC_URL
@@ -88,7 +88,9 @@ def test_waits_for_the_required_confirmations(sessions, w3, deployed):
 
 def test_same_key_never_sends_twice(sessions, w3, deployed):
     request_transfer(sessions, deployed, "same")
-    request_transfer(sessions, deployed, "same", tokens=999)
+    request_transfer(sessions, deployed, "same")
+    with pytest.raises(IdempotencyConflict):
+        request_transfer(sessions, deployed, "same", tokens=999)
 
     worker = make_worker(sessions)
     run_until(worker, sessions, "same", "confirmed")

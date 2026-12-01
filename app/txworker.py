@@ -17,7 +17,14 @@ from app.chain import Endpoints
 from app.config import get_settings
 from app.db import make_engine, make_session_factory
 from app.models import OutboundTx
-from app.txqueue import GWEI, LocalKeySigner, TxWorker, enqueue, run_forever
+from app.txqueue import (
+    GWEI,
+    IdempotencyConflict,
+    LocalKeySigner,
+    TxWorker,
+    enqueue,
+    run_forever,
+)
 
 TOKEN_DECIMALS = 18
 TRANSFER_ABI = [
@@ -72,9 +79,12 @@ def main() -> None:
                 print(tx.id, tx.status, tx.idempotency_key, tx.nonce, tx.winning_hash or "-")
     elif args.command == "fund-rewards":
         data = transfer_calldata(settings.vault_address, args.tokens * 10**TOKEN_DECIMALS)
-        with sessions.begin() as session:
-            tx = enqueue(session, args.key, load_signer().address, settings.token_address, data)
-            print(f"tx {tx.id} is {tx.status}")
+        try:
+            with sessions.begin() as session:
+                tx = enqueue(session, args.key, load_signer().address, settings.token_address, data)
+                print(f"tx {tx.id} is {tx.status}")
+        except IdempotencyConflict as exc:
+            raise SystemExit(f"{exc}. Use a new --key for a new transfer.") from exc
     else:
         if settings.tx_metrics_port:
             start_http_server(settings.tx_metrics_port, addr="127.0.0.1")
