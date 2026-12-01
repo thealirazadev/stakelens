@@ -83,7 +83,9 @@ def create_app(
     engine = engine or make_engine(settings.database_url)
     sessions = make_session_factory(engine)
     if anthropic_client is None and settings.anthropic_api_key:
-        anthropic_client = anthropic.Anthropic(api_key=settings.anthropic_api_key)
+        anthropic_client = anthropic.Anthropic(
+            api_key=settings.anthropic_api_key, timeout=settings.assistant_timeout_seconds
+        )
 
     app = FastAPI(title="stakelens", version="0.1.0")
     cache = ShortCache(settings.aggregate_cache_seconds)
@@ -94,9 +96,14 @@ def create_app(
 
     Db = Annotated[Session, Depends(db)]
 
-    def signed_in_wallet(session: Db, authorization: Annotated[str | None, Header()] = None) -> str:
+    def signed_in_wallet(authorization: Annotated[str | None, Header()] = None) -> str:
         scheme, _, token = (authorization or "").partition(" ")
-        wallet = auth.wallet_for_token(session, token) if scheme.lower() == "bearer" else None
+        wallet = None
+        if scheme.lower() == "bearer":
+            # Its own short session: a request-scoped one would keep its connection checked out
+            # until the response is sent, including through the assistant's model calls.
+            with sessions() as session:
+                wallet = auth.wallet_for_token(session, token)
         if wallet is None:
             raise HTTPException(401, "sign in required")
         return wallet
@@ -171,28 +178,44 @@ def create_app(
         return queries.wallet_position(session, wallet, settings.confirmations)
 
     @app.post("/assistant/ask")
-    def assistant_ask(body: AskRequest, wallet: Wallet, session: Db) -> dict:
+    def assistant_ask(body: AskRequest, wallet: Wallet) -> dict:
         if anthropic_client is None:
             raise HTTPException(503, "assistant is not configured: ANTHROPIC_API_KEY is not set")
-        if assistant.calls_in_last_hour(session, wallet) >= settings.assistant_hourly_limit:
+        # The reservation and the usage record get their own transactions: the reservation must
+        # be visible to concurrent requests before the model is called, and the usage must be
+        # kept even when the request itself fails.
+        with sessions.begin() as booking:
+            call_id = assistant.reserve_call(
+                booking, wallet, settings.assistant_model, settings.assistant_hourly_limit
+            )
+        if call_id is None:
             raise HTTPException(429, "hourly question limit reached for this wallet")
+
+        answer = assistant.Answer(text="")
+        outcome = "failed"
         try:
-            answer = assistant.ask(
+            assistant.ask(
                 anthropic_client,
                 settings.assistant_model,
-                session,
+                sessions,
                 settings.confirmations,
                 wallet,
                 body.question,
+                answer,
             )
+            outcome = "answered"
         except anthropic.RateLimitError as exc:
             raise HTTPException(503, "the model is rate limited, try again shortly") from exc
+        except anthropic.APITimeoutError as exc:
+            raise HTTPException(504, "the model took too long to answer") from exc
         except (anthropic.APIStatusError, anthropic.APIConnectionError) as exc:
             log.warning("anthropic call failed: %s", exc)
             raise HTTPException(502, "the model could not be reached") from exc
         except assistant.AssistantError as exc:
             raise HTTPException(502, str(exc)) from exc
-        assistant.record_call(session, wallet, settings.assistant_model, answer)
+        finally:
+            with sessions.begin() as booking:
+                assistant.finish_call(booking, call_id, answer, outcome)
         return {"answer": answer.text, "tools_used": answer.tools_used}
 
     return app

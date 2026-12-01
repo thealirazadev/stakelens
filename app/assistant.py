@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 
 import anthropic
 from sqlalchemy import func, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, sessionmaker
 from web3 import Web3
 
 from app import queries
@@ -18,6 +18,8 @@ from app.models import AssistantCall
 MAX_TURNS = 6
 MAX_LIST_LIMIT = 50
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
+# First key of the per-wallet advisory lock that serialises the hourly limit check.
+RATE_LIMIT_LOCK_NAMESPACE = 7_201_457
 
 SYSTEM_PROMPT = """You answer questions about one staking vault for its users.
 
@@ -132,12 +134,22 @@ def _tool_result(session: Session, confirmations: int, block) -> dict:
 def ask(
     client: anthropic.Anthropic,
     model: str,
-    session: Session,
+    sessions: sessionmaker[Session],
     confirmations: int,
     wallet: str,
     question: str,
+    answer: Answer | None = None,
 ) -> Answer:
-    answer = Answer(text="")
+    """Runs the tool loop until the model answers.
+
+    Token usage is added to ``answer`` after every model call, so a caller that passes its own
+    Answer still knows what was spent when this raises part way through.
+
+    Each round of tool calls reads in its own short transaction. A model call can take many
+    seconds, and holding a pooled connection through it would let a handful of questions starve
+    the rest of the API.
+    """
+    answer = answer if answer is not None else Answer(text="")
     messages: list[dict] = [
         {"role": "user", "content": f"The signed-in wallet is {wallet}.\n\n{question}"}
     ]
@@ -162,12 +174,9 @@ def ask(
             calls = [block for block in response.content if block.type == "tool_use"]
             answer.tools_used.extend(call.name for call in calls)
             messages.append({"role": "assistant", "content": response.content})
-            messages.append(
-                {
-                    "role": "user",
-                    "content": [_tool_result(session, confirmations, call) for call in calls],
-                }
-            )
+            with sessions() as session:
+                results = [_tool_result(session, confirmations, call) for call in calls]
+            messages.append({"role": "user", "content": results})
             continue
 
         if response.stop_reason == "end_turn":
@@ -189,13 +198,35 @@ def calls_in_last_hour(session: Session, wallet: str) -> int:
     )
 
 
-def record_call(session: Session, wallet: str, model: str, answer: Answer) -> None:
-    session.add(
-        AssistantCall(
-            wallet=wallet,
-            model=model,
-            input_tokens=answer.input_tokens,
-            output_tokens=answer.output_tokens,
-            tool_calls=len(answer.tools_used),
-        )
+def reserve_call(session: Session, wallet: str, model: str, hourly_limit: int) -> int | None:
+    """Claims one of the wallet's hourly questions before the model is called.
+
+    Returns the call's id, or None when the limit is used up. The check and the insert run under a
+    per-wallet lock held until the caller commits, so concurrent questions cannot all see the same
+    count and overshoot the limit. Commit straight away so the lock is not held during the call.
+    """
+    session.execute(
+        select(func.pg_advisory_xact_lock(RATE_LIMIT_LOCK_NAMESPACE, func.hashtext(wallet)))
     )
+    if calls_in_last_hour(session, wallet) >= hourly_limit:
+        return None
+    call = AssistantCall(
+        wallet=wallet,
+        model=model,
+        input_tokens=0,
+        output_tokens=0,
+        tool_calls=0,
+        outcome="pending",
+    )
+    session.add(call)
+    session.flush()
+    return call.id
+
+
+def finish_call(session: Session, call_id: int, answer: Answer, outcome: str) -> None:
+    """Records what a reserved call spent, whether or not it produced an answer."""
+    call = session.get(AssistantCall, call_id)
+    call.input_tokens = answer.input_tokens
+    call.output_tokens = answer.output_tokens
+    call.tool_calls = len(answer.tools_used)
+    call.outcome = outcome
