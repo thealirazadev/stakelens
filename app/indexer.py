@@ -76,10 +76,13 @@ class Indexer:
 
         with self._sessions.begin() as session:
             state = self._state(session)
-            state.chain_head = head
+            # After a failover the node answering may be a backup a few blocks behind. Storing its
+            # lower head would make confirmed events show as pending again, so the stored head only
+            # moves up. A real fork resets it instead, in _roll_back.
+            state.chain_head = max(state.chain_head, head)
             state.updated_at = func.now()
             if self._tip_is_on_another_fork(session, state, head):
-                self._roll_back(session, state)
+                self._roll_back(session, state, head)
                 result.reorgs += 1
 
         while result.blocks < self._batch_size:
@@ -96,7 +99,7 @@ class Indexer:
                     break
                 previous = session.get(IndexedBlock, number - 1)
                 if previous is not None and previous.hash != block.parent_hash:
-                    self._roll_back(session, state)
+                    self._roll_back(session, state, head)
                     result.reorgs += 1
                     continue
                 events = self._chain.events(block.hash)
@@ -192,7 +195,7 @@ class Indexer:
             raise RpcUnavailable(f"node has no block {number}")
         return block
 
-    def _roll_back(self, session: Session, state: IndexerState) -> None:
+    def _roll_back(self, session: Session, state: IndexerState, head: int) -> None:
         old_tip = state.last_block
         ancestor = self._find_common_ancestor(session, old_tip)
         depth = old_tip - ancestor
@@ -204,6 +207,10 @@ class Indexer:
         ).all()
         session.execute(delete(IndexedBlock).where(IndexedBlock.number > ancestor))
         state.last_block = ancestor
+        # The highest head seen may have belonged to the abandoned branch, which can be longer
+        # than the one that won. Take this node's head as it is, even if lower: understating
+        # confirmations for a moment is safe, overstating them is not.
+        state.chain_head = head
         session.add(
             Reorg(
                 old_tip=old_tip,
