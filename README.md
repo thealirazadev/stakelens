@@ -141,17 +141,19 @@ The assistant's tests run the real Anthropic SDK against a local stub. They chec
 |---|---|---|
 | `GET /health` | | Sync position |
 | `GET /vault/stats` | | Totals, stakers, indexer lag |
-| `GET /vault/events` | | Recent events with confirmation status |
+| `GET /vault/events` | | Events, newest first, with confirmation status. Pages with `before` |
 | `GET /vault/stakers` | | Largest stakes |
 | `GET /vault/reorgs` | | Reorgs handled |
 | `GET /vault/reconciliation` | | Latest check against the contract |
 | `GET /metrics` | | Prometheus metrics read from the database |
 | `GET /wallets/{address}/position` | | One wallet's balance |
-| `GET /wallets/{address}/events` | | One wallet's events |
+| `GET /wallets/{address}/events` | | One wallet's events. Pages with `before` |
 | `POST /auth/challenge` | | Get a message to sign |
 | `POST /auth/verify` | | Exchange a signature for a session token |
 | `GET /me/position` | Bearer | The signed-in wallet's balance |
 | `POST /assistant/ask` | Bearer | Ask a question |
+
+Event lists take `limit` (up to 200) and `before`. Each event has a `cursor`, its `block_number:log_index`; pass the last one as `before` for the next page. Paging follows chain position rather than an offset, so events indexed in the meantime don't shift a page or appear twice.
 
 Interactive docs are at `/docs` while the API is running.
 

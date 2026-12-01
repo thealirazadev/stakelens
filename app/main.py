@@ -20,6 +20,7 @@ from app.metrics import render_database_metrics
 
 log = logging.getLogger("stakelens.api")
 WEB_DIR = Path(__file__).parent / "web"
+MAX_BIGINT = 2**63 - 1
 
 
 class ChallengeRequest(BaseModel):
@@ -74,6 +75,19 @@ def _path_wallet(address: str) -> str:
         raise HTTPException(422, str(exc)) from exc
 
 
+def _cursor(value: str | None) -> tuple[int, int] | None:
+    if value is None:
+        return None
+    try:
+        block_number, log_index = queries.parse_event_cursor(value)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    # Both columns are BIGINT, so anything larger could only fail inside Postgres.
+    if block_number > MAX_BIGINT or log_index > MAX_BIGINT:
+        raise HTTPException(422, "cursor is out of range")
+    return block_number, log_index
+
+
 def create_app(
     settings: Settings | None = None,
     engine: Engine | None = None,
@@ -110,6 +124,13 @@ def create_app(
 
     Wallet = Annotated[str, Depends(signed_in_wallet)]
     Limit = Annotated[int, Query(ge=1, le=200)]
+    Before = Annotated[
+        str | None,
+        Query(
+            max_length=40,
+            description="An event's `cursor`. Returns the events before it, for the next page.",
+        ),
+    ]
 
     @app.get("/", include_in_schema=False)
     def index() -> FileResponse:
@@ -132,8 +153,8 @@ def create_app(
         return cache.get("stats", lambda: queries.vault_stats(session, settings.confirmations))
 
     @app.get("/vault/events")
-    def vault_events(session: Db, limit: Limit = 50) -> list[dict]:
-        return queries.recent_events(session, settings.confirmations, limit)
+    def vault_events(session: Db, limit: Limit = 50, before: Before = None) -> list[dict]:
+        return queries.recent_events(session, settings.confirmations, limit, before=_cursor(before))
 
     @app.get("/vault/stakers")
     def vault_stakers(session: Db, limit: Limit = 10) -> list[dict]:
@@ -148,9 +169,15 @@ def create_app(
         return queries.wallet_position(session, _path_wallet(address), settings.confirmations)
 
     @app.get("/wallets/{address}/events")
-    def wallet_events(address: str, session: Db, limit: Limit = 50) -> list[dict]:
+    def wallet_events(
+        address: str, session: Db, limit: Limit = 50, before: Before = None
+    ) -> list[dict]:
         return queries.recent_events(
-            session, settings.confirmations, limit, wallet=_path_wallet(address)
+            session,
+            settings.confirmations,
+            limit,
+            wallet=_path_wallet(address),
+            before=_cursor(before),
         )
 
     @app.post("/auth/challenge")
