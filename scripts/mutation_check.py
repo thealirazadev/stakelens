@@ -45,6 +45,13 @@ MUTATIONS = [
         INDEXER_TESTS,
     ),
     (
+        "pruning drops a block a rollback can still return to",
+        "app/indexer.py",
+        "IndexedBlock.number < last_block - self._max_reorg_depth",
+        "IndexedBlock.number <= last_block - self._max_reorg_depth",
+        INDEXER_TESTS,
+    ),
+    (
         "log range never shrinks",
         "app/indexer.py",
         "self._log_range_size = max(self._log_range_size // 2, 1)",

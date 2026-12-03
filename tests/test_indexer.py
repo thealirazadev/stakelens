@@ -349,3 +349,65 @@ def test_confirmed_balance_excludes_recent_blocks(sessions):
 )
 def test_format_units_is_exact(wei, text):
     assert queries.format_units(wei) == text
+
+
+def stored_blocks(sessions) -> list[int]:
+    with sessions() as session:
+        return list(session.scalars(select(IndexedBlock.number).order_by(IndexedBlock.number)))
+
+
+def test_block_hashes_deeper_than_the_reorg_limit_are_pruned(sessions):
+    chain = FakeChain()
+    indexer = make_indexer(sessions, chain, max_reorg_depth=5)
+    for _ in range(30):
+        chain.mine(("Staked", ALICE, E18))
+        indexer.sync_once()
+
+    assert stored_blocks(sessions) == list(range(25, 31))
+    assert staked(sessions, ALICE) == 30 * E18
+
+
+def test_range_indexed_history_is_pruned_too(sessions):
+    chain = FakeChain()
+    for _ in range(200):
+        chain.mine(("Staked", ALICE, E18))
+
+    drain(make_indexer(sessions, chain, max_reorg_depth=10, batch_size=1000))
+
+    assert stored_blocks(sessions) == list(range(190, 201))
+    assert staked(sessions, ALICE) == 200 * E18
+
+
+def test_reorg_at_the_full_depth_still_unwinds_after_pruning(sessions):
+    chain = FakeChain()
+    indexer = make_indexer(sessions, chain, max_reorg_depth=5)
+    for _ in range(30):
+        chain.mine(("Staked", ALICE, E18))
+        indexer.sync_once()
+
+    chain.fork_from(25)  # The deepest block a rollback may return to.
+    for _ in range(6):
+        chain.mine(("Staked", BOB, E18))
+    drain(indexer)
+
+    assert staked(sessions, ALICE) == 25 * E18
+    assert staked(sessions, BOB) == 6 * E18
+    with sessions() as session:
+        reorg = session.scalar(select(Reorg))
+    assert (reorg.old_tip, reorg.ancestor_block, reorg.depth) == (30, 25, 5)
+
+
+def test_reorg_past_the_pruned_depth_stops_and_keeps_data(sessions):
+    chain = FakeChain()
+    indexer = make_indexer(sessions, chain, max_reorg_depth=5)
+    for _ in range(30):
+        chain.mine(("Staked", ALICE, E18))
+        indexer.sync_once()
+
+    chain.fork_from(24)
+    for _ in range(7):
+        chain.mine()
+
+    with pytest.raises(DeepReorgError):
+        indexer.sync_once()
+    assert staked(sessions, ALICE) == 30 * E18
