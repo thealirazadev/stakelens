@@ -174,10 +174,17 @@ class Indexer:
         # Only blocks holding events need a header, for their timestamp. Everything else in the
         # range is skipped, which is where the saving comes from.
         by_block: dict[int, list[ChainEvent]] = {}
+        log_hashes: dict[int, set[str]] = {}
         for item in located:
             by_block.setdefault(item.block_number, []).append(item.event)
+            log_hashes.setdefault(item.block_number, set()).add(item.block_hash)
         for number, events in by_block.items():
             block = self._require_block(number)
+            # The logs and the header are separate calls and may be answered by different nodes.
+            # If they name different blocks, one node is on another branch: store neither answer
+            # and let the next pass ask again, rather than file the events under a wrong hash.
+            if log_hashes[number] != {block.hash}:
+                raise RpcUnavailable(f"nodes disagree on block {number}, retrying")
             self._store_events(session, block, events)
             if number != last:
                 session.add(

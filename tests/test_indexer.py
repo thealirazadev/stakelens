@@ -2,6 +2,7 @@ import pytest
 from sqlalchemy import delete, func, select
 
 from app import queries
+from app.chain import LocatedEvent, RpcUnavailable
 from app.indexer import DeepReorgError, Indexer
 from app.models import IndexedBlock, IndexerState, Reorg, VaultEvent
 from tests.fakes import ALICE, BOB, FakeChain
@@ -349,3 +350,40 @@ def test_confirmed_balance_excludes_recent_blocks(sessions):
 )
 def test_format_units_is_exact(wei, text):
     assert queries.format_units(wei) == text
+
+
+class SplitBrainChain(FakeChain):
+    """Answers log ranges from a different branch than block headers, as two nodes on either side
+    of a failover can when one of them is on a stale fork."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.stale_range_hashes = False
+
+    def events_in_range(self, first: int, last: int) -> list[LocatedEvent]:
+        located = super().events_in_range(first, last)
+        if not self.stale_range_hashes:
+            return located
+        return [LocatedEvent(item.block_number, "0x" + "e" * 64, item.event) for item in located]
+
+
+def test_range_logs_from_another_branch_than_the_headers_are_not_stored(sessions):
+    chain = SplitBrainChain()
+    for _ in range(30):
+        chain.mine(("Staked", ALICE, E18))
+    chain.stale_range_hashes = True
+    indexer = make_indexer(sessions, chain, max_reorg_depth=5, batch_size=1000)
+
+    with pytest.raises(RpcUnavailable):
+        indexer.sync_once()
+
+    with sessions() as session:
+        assert session.scalar(select(func.count()).select_from(VaultEvent)) == 0
+        assert session.scalar(select(IndexerState.last_block)) in (None, -1)
+
+    chain.stale_range_hashes = False
+    drain(indexer)
+    assert staked(sessions, ALICE) == 30 * E18
+    with sessions() as session:
+        stored = set(session.scalars(select(VaultEvent.block_hash)))
+    assert stored <= {block.hash for block in chain.blocks}
