@@ -392,8 +392,8 @@ def test_range_logs_from_another_branch_than_the_headers_are_not_stored(sessions
 
 
 def test_rollback_reads_only_the_hashes_within_reorg_depth(sessions):
-    # Every block near the head is stored, so after months of indexing the table holds millions
-    # of rows. Finding the common ancestor must not load all of them.
+    # A database indexed before pruning existed can hold millions of block hashes until its next
+    # pass prunes them. Finding the common ancestor must not load all of them.
     chain = FakeChain()
     for _ in range(300):
         chain.mine()
@@ -447,8 +447,9 @@ def test_range_end_block_is_stored_with_the_header_its_logs_were_checked_against
     with sessions() as session:
         stored = dict(session.execute(select(IndexedBlock.number, IndexedBlock.hash)).all())
         logged = dict(session.execute(select(VaultEvent.block_number, VaultEvent.block_hash)).all())
-    assert 9 in logged
-    assert all(stored[number] == block_hash for number, block_hash in logged.items())
+    # Blocks deeper than max_reorg_depth below the tip are pruned, so compare where both exist.
+    assert 9 in logged and 9 in stored
+    assert all(stored[number] == logged[number] for number in stored.keys() & logged.keys())
 
 
 def test_a_fork_that_resolves_back_before_the_rollback_records_no_reorg(sessions):
@@ -479,3 +480,65 @@ def test_a_fork_that_resolves_back_before_the_rollback_records_no_reorg(sessions
     assert staked(sessions, ALICE) == 4 * E18
     with sessions() as session:
         assert session.scalar(select(func.count()).select_from(Reorg)) == 0
+
+
+def stored_blocks(sessions) -> list[int]:
+    with sessions() as session:
+        return list(session.scalars(select(IndexedBlock.number).order_by(IndexedBlock.number)))
+
+
+def test_block_hashes_deeper_than_the_reorg_limit_are_pruned(sessions):
+    chain = FakeChain()
+    indexer = make_indexer(sessions, chain, max_reorg_depth=5)
+    for _ in range(30):
+        chain.mine(("Staked", ALICE, E18))
+        indexer.sync_once()
+
+    assert stored_blocks(sessions) == list(range(25, 31))
+    assert staked(sessions, ALICE) == 30 * E18
+
+
+def test_range_indexed_history_is_pruned_too(sessions):
+    chain = FakeChain()
+    for _ in range(200):
+        chain.mine(("Staked", ALICE, E18))
+
+    drain(make_indexer(sessions, chain, max_reorg_depth=10, batch_size=1000))
+
+    assert stored_blocks(sessions) == list(range(190, 201))
+    assert staked(sessions, ALICE) == 200 * E18
+
+
+def test_reorg_at_the_full_depth_still_unwinds_after_pruning(sessions):
+    chain = FakeChain()
+    indexer = make_indexer(sessions, chain, max_reorg_depth=5)
+    for _ in range(30):
+        chain.mine(("Staked", ALICE, E18))
+        indexer.sync_once()
+
+    chain.fork_from(25)  # The deepest block a rollback may return to.
+    for _ in range(6):
+        chain.mine(("Staked", BOB, E18))
+    drain(indexer)
+
+    assert staked(sessions, ALICE) == 25 * E18
+    assert staked(sessions, BOB) == 6 * E18
+    with sessions() as session:
+        reorg = session.scalar(select(Reorg))
+    assert (reorg.old_tip, reorg.ancestor_block, reorg.depth) == (30, 25, 5)
+
+
+def test_reorg_past_the_pruned_depth_stops_and_keeps_data(sessions):
+    chain = FakeChain()
+    indexer = make_indexer(sessions, chain, max_reorg_depth=5)
+    for _ in range(30):
+        chain.mine(("Staked", ALICE, E18))
+        indexer.sync_once()
+
+    chain.fork_from(24)
+    for _ in range(7):
+        chain.mine()
+
+    with pytest.raises(DeepReorgError):
+        indexer.sync_once()
+    assert staked(sessions, ALICE) == 30 * E18

@@ -162,8 +162,7 @@ Interactive docs are at `/docs` while the API is running.
 - It has only run against a local chain. Deployment and Etherscan verification are built, but have not been run on a public network.
 - The transaction queue sends one transaction per sender at a time, so throughput is limited by confirmation time. Signing uses a local key. KMS support is an interface, not an implementation.
 - `/metrics` is unauthenticated, so keep it behind a private network in production.
-- Blocks indexed through log ranges are not all stored, so a fork deeper than `MAX_REORG_DEPTH` stops the indexer rather than unwinding.
-- Blocks indexed one at a time are all kept. There is no pruning yet.
+- Only the last `MAX_REORG_DEPTH` block hashes are kept, so a fork deeper than that stops the indexer rather than unwinding.
 - Smart contract wallets (ERC-1271) can't sign in.
 - It tracks one vault on one chain.
 
