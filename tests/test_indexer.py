@@ -1,8 +1,10 @@
+from collections import Counter
+
 import pytest
 from sqlalchemy import delete, event, func, select
 
 from app import queries
-from app.chain import LocatedEvent, RpcUnavailable
+from app.chain import BlockRef, LocatedEvent, RpcUnavailable
 from app.indexer import DeepReorgError, Indexer
 from app.models import IndexedBlock, IndexerState, Reorg, VaultEvent
 from tests.fakes import ALICE, BOB, FakeChain
@@ -419,3 +421,31 @@ def test_rollback_reads_only_the_hashes_within_reorg_depth(sessions):
     assert staked(sessions, ALICE) == 0
     assert staked(sessions, BOB) == E18
     assert loaded and min(loaded) >= 300 - 10
+
+
+def test_range_end_block_is_stored_with_the_header_its_logs_were_checked_against(sessions):
+    # The last block of a log range is looked up once: its logs are checked against that header,
+    # so the stored hash must be the same one, even if a second lookup would reach another node.
+    class FlakyHeaders(FakeChain):
+        def __init__(self) -> None:
+            super().__init__()
+            self.seen: Counter[int] = Counter()
+
+        def block(self, number):
+            found = super().block(number)
+            self.seen[number] += 1
+            if found is None or self.seen[number] != 2:
+                return found
+            return BlockRef(found.number, "0x" + "f" * 64, found.parent_hash, found.timestamp)
+
+    chain = FlakyHeaders()
+    for _ in range(30):
+        chain.mine(("Staked", ALICE, E18))
+    indexer = make_indexer(sessions, chain, max_reorg_depth=5, log_range_size=10, batch_size=10)
+    indexer.sync_once()  # One log range, blocks 0 to 9.
+
+    with sessions() as session:
+        stored = dict(session.execute(select(IndexedBlock.number, IndexedBlock.hash)).all())
+        logged = dict(session.execute(select(VaultEvent.block_number, VaultEvent.block_hash)).all())
+    assert 9 in logged
+    assert all(stored[number] == block_hash for number, block_hash in logged.items())

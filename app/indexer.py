@@ -178,8 +178,9 @@ class Indexer:
         for item in located:
             by_block.setdefault(item.block_number, []).append(item.event)
             log_hashes.setdefault(item.block_number, set()).add(item.block_hash)
+        headers: dict[int, BlockRef] = {}
         for number, events in by_block.items():
-            block = self._require_block(number)
+            block = headers[number] = self._require_block(number)
             # The logs and the header are separate calls and may be answered by different nodes.
             # If they name different blocks, one node is on another branch: store neither answer
             # and let the next pass ask again, rather than file the events under a wrong hash.
@@ -192,7 +193,9 @@ class Indexer:
                         number=block.number, hash=block.hash, parent_hash=block.parent_hash
                     )
                 )
-        self._store_block(session, state, self._require_block(last))
+        # Reuse the header already checked against the logs: a second lookup may reach a node on
+        # another branch and store a hash the events were not filed under.
+        self._store_block(session, state, headers.get(last) or self._require_block(last))
         result.blocks += last - first + 1
         result.events += len(located)
 
