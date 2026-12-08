@@ -81,8 +81,9 @@ class Indexer:
             # moves up. A real fork resets it instead, in _roll_back.
             state.chain_head = max(state.chain_head, head)
             state.updated_at = func.now()
-            if self._tip_is_on_another_fork(session, state, head):
-                self._roll_back(session, state, head)
+            if self._tip_is_on_another_fork(session, state, head) and self._roll_back(
+                session, state, head
+            ):
                 result.reorgs += 1
 
         while result.blocks < self._batch_size:
@@ -99,7 +100,10 @@ class Indexer:
                     break
                 previous = session.get(IndexedBlock, number - 1)
                 if previous is not None and previous.hash != block.parent_hash:
-                    self._roll_back(session, state, head)
+                    if not self._roll_back(session, state, head):
+                        # The node no longer disagrees with what we stored: it answered from
+                        # another branch a moment ago. Ask again on the next pass.
+                        break
                     result.reorgs += 1
                     continue
                 events = self._chain.events(block.hash)
@@ -205,9 +209,16 @@ class Indexer:
             raise RpcUnavailable(f"node has no block {number}")
         return block
 
-    def _roll_back(self, session: Session, state: IndexerState, head: int) -> None:
+    def _roll_back(self, session: Session, state: IndexerState, head: int) -> bool:
+        """Returns False when the stored tip turns out to be canonical after all.
+
+        That happens when the node switched branches between two lookups. Nothing is removed and
+        no reorg is recorded, because none of the stored data was wrong.
+        """
         old_tip = state.last_block
         ancestor = self._find_common_ancestor(session, old_tip)
+        if ancestor == old_tip:
+            return False
         depth = old_tip - ancestor
 
         removed = session.scalars(
@@ -236,6 +247,7 @@ class Indexer:
             ancestor,
             len(removed),
         )
+        return True
 
     def _find_common_ancestor(self, session: Session, tip: int) -> int:
         # Blocks indexed in range mode are not all stored, so walk the stored ones only. Nothing

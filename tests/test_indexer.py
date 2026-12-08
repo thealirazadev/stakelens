@@ -449,3 +449,33 @@ def test_range_end_block_is_stored_with_the_header_its_logs_were_checked_against
         logged = dict(session.execute(select(VaultEvent.block_number, VaultEvent.block_hash)).all())
     assert 9 in logged
     assert all(stored[number] == block_hash for number, block_hash in logged.items())
+
+
+def test_a_fork_that_resolves_back_before_the_rollback_records_no_reorg(sessions):
+    # The node shows a competing block 4, then settles back on the branch we already stored
+    # before the rollback looks for the common ancestor. Nothing is rolled back, so nothing
+    # should be recorded as a reorg.
+    class FlipsBack(FakeChain):
+        competing: BlockRef | None = None
+
+        def block(self, number):
+            if number == 4 and self.competing is not None:
+                competing, self.competing = self.competing, None
+                return competing
+            return super().block(number)
+
+    chain = FlipsBack()
+    for _ in range(4):
+        chain.mine(("Staked", ALICE, E18))
+    indexer = make_indexer(sessions, chain, batch_size=4)
+    indexer.sync_once()  # Blocks 0 to 3.
+
+    real = chain.blocks[4]
+    chain.competing = BlockRef(4, "0x" + "c" * 64, "0x" + "d" * 64, real.timestamp)
+    result = indexer.sync_once()
+
+    assert result.reorgs == 0
+    drain(indexer)
+    assert staked(sessions, ALICE) == 4 * E18
+    with sessions() as session:
+        assert session.scalar(select(func.count()).select_from(Reorg)) == 0
