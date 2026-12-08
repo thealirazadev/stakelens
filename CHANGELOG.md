@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- The indexer keeps only the last `MAX_REORG_DEPTH` block hashes, the deepest a rollback ever
+  reads, and deletes older rows after each pass that indexed something. Before this,
+  `indexed_blocks` grew with the chain. On an existing database the first such pass deletes the
+  backlog in one go.
 - Catch-up through log ranges checks that each log's block hash matches the block header it
   is stored with. The two come from separate calls, which after a failover can be answered by
   nodes on different branches; the pass now stops and retries instead of filing events under
