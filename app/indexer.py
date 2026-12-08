@@ -235,20 +235,22 @@ class Indexer:
         )
 
     def _find_common_ancestor(self, session: Session, tip: int) -> int:
-        # Blocks indexed in range mode are not all stored, so walk the stored ones only.
+        # Blocks indexed in range mode are not all stored, so walk the stored ones only. Nothing
+        # deeper than max_reorg_depth is ever compared, so only those rows are read: the table
+        # keeps every block indexed near the head and grows with the chain.
         for stored in session.scalars(
             select(IndexedBlock)
-            .where(IndexedBlock.number <= tip)
+            .where(
+                IndexedBlock.number <= tip,
+                IndexedBlock.number >= tip - self._max_reorg_depth,
+            )
             .order_by(IndexedBlock.number.desc())
         ):
-            if tip - stored.number > self._max_reorg_depth:
-                break
             canonical = self._chain.block(stored.number)
             if canonical is not None and canonical.hash == stored.hash:
                 return stored.number
-        else:
-            if tip - (self._start_block - 1) <= self._max_reorg_depth:
-                return self._start_block - 1
+        if tip - (self._start_block - 1) <= self._max_reorg_depth:
+            return self._start_block - 1
         raise DeepReorgError(f"no common ancestor within {self._max_reorg_depth} blocks of {tip}")
 
 

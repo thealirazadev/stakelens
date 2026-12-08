@@ -1,5 +1,5 @@
 import pytest
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, event, func, select
 
 from app import queries
 from app.chain import LocatedEvent, RpcUnavailable
@@ -387,3 +387,35 @@ def test_range_logs_from_another_branch_than_the_headers_are_not_stored(sessions
     with sessions() as session:
         stored = set(session.scalars(select(VaultEvent.block_hash)))
     assert stored <= {block.hash for block in chain.blocks}
+
+
+def test_rollback_reads_only_the_hashes_within_reorg_depth(sessions):
+    # Every block near the head is stored, so after months of indexing the table holds millions
+    # of rows. Finding the common ancestor must not load all of them.
+    chain = FakeChain()
+    for _ in range(300):
+        chain.mine()
+    chain.mine(("Staked", ALICE, E18))
+    # A large depth stores every block, as the indexer does near the head.
+    drain(make_indexer(sessions, chain, max_reorg_depth=10_000, batch_size=1000))
+    indexer = make_indexer(sessions, chain, max_reorg_depth=10, batch_size=1000)
+
+    chain.fork_from(299)
+    chain.mine(("Staked", BOB, E18))
+    chain.mine()
+
+    loaded = []
+
+    @event.listens_for(sessions, "loaded_as_persistent")
+    def count(_session, instance):
+        if isinstance(instance, IndexedBlock):
+            loaded.append(instance.number)
+
+    try:
+        drain(indexer)
+    finally:
+        event.remove(sessions, "loaded_as_persistent", count)
+
+    assert staked(sessions, ALICE) == 0
+    assert staked(sessions, BOB) == E18
+    assert loaded and min(loaded) >= 300 - 10
