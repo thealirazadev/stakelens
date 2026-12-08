@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Catch-up through log ranges checks that each log's block hash matches the block header it
+  is stored with. The two come from separate calls, which after a failover can be answered by
+  nodes on different branches; the pass now stops and retries instead of filing events under
+  the wrong hash.
 - Sign-in deletes expired challenges when a new challenge is made, and expired sessions when a
   new session starts. Challenges are created without authentication, so before this the table
   grew with every request forever.

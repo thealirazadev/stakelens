@@ -1,7 +1,10 @@
+from collections import Counter
+
 import pytest
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, event, func, select
 
 from app import queries
+from app.chain import BlockRef, LocatedEvent, RpcUnavailable
 from app.indexer import DeepReorgError, Indexer
 from app.models import IndexedBlock, IndexerState, Reorg, VaultEvent
 from tests.fakes import ALICE, BOB, FakeChain
@@ -349,6 +352,134 @@ def test_confirmed_balance_excludes_recent_blocks(sessions):
 )
 def test_format_units_is_exact(wei, text):
     assert queries.format_units(wei) == text
+
+
+class SplitBrainChain(FakeChain):
+    """Answers log ranges from a different branch than block headers, as two nodes on either side
+    of a failover can when one of them is on a stale fork."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.stale_range_hashes = False
+
+    def events_in_range(self, first: int, last: int) -> list[LocatedEvent]:
+        located = super().events_in_range(first, last)
+        if not self.stale_range_hashes:
+            return located
+        return [LocatedEvent(item.block_number, "0x" + "e" * 64, item.event) for item in located]
+
+
+def test_range_logs_from_another_branch_than_the_headers_are_not_stored(sessions):
+    chain = SplitBrainChain()
+    for _ in range(30):
+        chain.mine(("Staked", ALICE, E18))
+    chain.stale_range_hashes = True
+    indexer = make_indexer(sessions, chain, max_reorg_depth=5, batch_size=1000)
+
+    with pytest.raises(RpcUnavailable):
+        indexer.sync_once()
+
+    with sessions() as session:
+        assert session.scalar(select(func.count()).select_from(VaultEvent)) == 0
+        assert session.scalar(select(IndexerState.last_block)) in (None, -1)
+
+    chain.stale_range_hashes = False
+    drain(indexer)
+    assert staked(sessions, ALICE) == 30 * E18
+    with sessions() as session:
+        stored = set(session.scalars(select(VaultEvent.block_hash)))
+    assert stored <= {block.hash for block in chain.blocks}
+
+
+def test_rollback_reads_only_the_hashes_within_reorg_depth(sessions):
+    # A database indexed before pruning existed can hold millions of block hashes until its next
+    # pass prunes them. Finding the common ancestor must not load all of them.
+    chain = FakeChain()
+    for _ in range(300):
+        chain.mine()
+    chain.mine(("Staked", ALICE, E18))
+    # A large depth stores every block, as the indexer does near the head.
+    drain(make_indexer(sessions, chain, max_reorg_depth=10_000, batch_size=1000))
+    indexer = make_indexer(sessions, chain, max_reorg_depth=10, batch_size=1000)
+
+    chain.fork_from(299)
+    chain.mine(("Staked", BOB, E18))
+    chain.mine()
+
+    loaded = []
+
+    @event.listens_for(sessions, "loaded_as_persistent")
+    def count(_session, instance):
+        if isinstance(instance, IndexedBlock):
+            loaded.append(instance.number)
+
+    try:
+        drain(indexer)
+    finally:
+        event.remove(sessions, "loaded_as_persistent", count)
+
+    assert staked(sessions, ALICE) == 0
+    assert staked(sessions, BOB) == E18
+    assert loaded and min(loaded) >= 300 - 10
+
+
+def test_range_end_block_is_stored_with_the_header_its_logs_were_checked_against(sessions):
+    # The last block of a log range is looked up once: its logs are checked against that header,
+    # so the stored hash must be the same one, even if a second lookup would reach another node.
+    class FlakyHeaders(FakeChain):
+        def __init__(self) -> None:
+            super().__init__()
+            self.seen: Counter[int] = Counter()
+
+        def block(self, number):
+            found = super().block(number)
+            self.seen[number] += 1
+            if found is None or self.seen[number] != 2:
+                return found
+            return BlockRef(found.number, "0x" + "f" * 64, found.parent_hash, found.timestamp)
+
+    chain = FlakyHeaders()
+    for _ in range(30):
+        chain.mine(("Staked", ALICE, E18))
+    indexer = make_indexer(sessions, chain, max_reorg_depth=5, log_range_size=10, batch_size=10)
+    indexer.sync_once()  # One log range, blocks 0 to 9.
+
+    with sessions() as session:
+        stored = dict(session.execute(select(IndexedBlock.number, IndexedBlock.hash)).all())
+        logged = dict(session.execute(select(VaultEvent.block_number, VaultEvent.block_hash)).all())
+    # Blocks deeper than max_reorg_depth below the tip are pruned, so compare where both exist.
+    assert 9 in logged and 9 in stored
+    assert all(stored[number] == logged[number] for number in stored.keys() & logged.keys())
+
+
+def test_a_fork_that_resolves_back_before_the_rollback_records_no_reorg(sessions):
+    # The node shows a competing block 4, then settles back on the branch we already stored
+    # before the rollback looks for the common ancestor. Nothing is rolled back, so nothing
+    # should be recorded as a reorg.
+    class FlipsBack(FakeChain):
+        competing: BlockRef | None = None
+
+        def block(self, number):
+            if number == 4 and self.competing is not None:
+                competing, self.competing = self.competing, None
+                return competing
+            return super().block(number)
+
+    chain = FlipsBack()
+    for _ in range(4):
+        chain.mine(("Staked", ALICE, E18))
+    indexer = make_indexer(sessions, chain, batch_size=4)
+    indexer.sync_once()  # Blocks 0 to 3.
+
+    real = chain.blocks[4]
+    chain.competing = BlockRef(4, "0x" + "c" * 64, "0x" + "d" * 64, real.timestamp)
+    result = indexer.sync_once()
+
+    assert result.reorgs == 0
+    drain(indexer)
+    assert staked(sessions, ALICE) == 4 * E18
+    with sessions() as session:
+        assert session.scalar(select(func.count()).select_from(Reorg)) == 0
 
 
 def stored_blocks(sessions) -> list[int]:

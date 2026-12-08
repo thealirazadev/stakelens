@@ -14,6 +14,7 @@ than that, so older hashes would never be read again and the table would grow wi
 
 import logging
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from decimal import Decimal
 
@@ -26,7 +27,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from app.chain import BlockRef, ChainEvent, ChainReader, RangeTooLarge, RpcUnavailable, Web3Chain
 from app.config import get_settings
 from app.db import make_engine, make_session_factory
-from app.metrics import BLOCKS_INDEXED, EVENTS_INDEXED, REORGS, SYNC_SECONDS
+from app.metrics import BLOCKS_INDEXED, EVENTS_INDEXED, RECONCILE_ERRORS, REORGS, SYNC_SECONDS
 from app.models import IndexedBlock, IndexerState, Reorg, VaultEvent
 from app.reconcile import reconcile
 
@@ -79,10 +80,14 @@ class Indexer:
 
         with self._sessions.begin() as session:
             state = self._state(session)
-            state.chain_head = head
+            # After a failover the node answering may be a backup a few blocks behind. Storing its
+            # lower head would make confirmed events show as pending again, so the stored head only
+            # moves up. A real fork resets it instead, in _roll_back.
+            state.chain_head = max(state.chain_head, head)
             state.updated_at = func.now()
-            if self._tip_is_on_another_fork(session, state, head):
-                self._roll_back(session, state)
+            if self._tip_is_on_another_fork(session, state, head) and self._roll_back(
+                session, state, head
+            ):
                 result.reorgs += 1
 
         while result.blocks < self._batch_size:
@@ -99,7 +104,10 @@ class Indexer:
                     break
                 previous = session.get(IndexedBlock, number - 1)
                 if previous is not None and previous.hash != block.parent_hash:
-                    self._roll_back(session, state)
+                    if not self._roll_back(session, state, head):
+                        # The node no longer disagrees with what we stored: it answered from
+                        # another branch a moment ago. Ask again on the next pass.
+                        break
                     result.reorgs += 1
                     continue
                 events = self._chain.events(block.hash)
@@ -191,10 +199,18 @@ class Indexer:
         # Only blocks holding events need a header, for their timestamp. Everything else in the
         # range is skipped, which is where the saving comes from.
         by_block: dict[int, list[ChainEvent]] = {}
+        log_hashes: dict[int, set[str]] = {}
         for item in located:
             by_block.setdefault(item.block_number, []).append(item.event)
+            log_hashes.setdefault(item.block_number, set()).add(item.block_hash)
+        headers: dict[int, BlockRef] = {}
         for number, events in by_block.items():
-            block = self._require_block(number)
+            block = headers[number] = self._require_block(number)
+            # The logs and the header are separate calls and may be answered by different nodes.
+            # If they name different blocks, one node is on another branch: store neither answer
+            # and let the next pass ask again, rather than file the events under a wrong hash.
+            if log_hashes[number] != {block.hash}:
+                raise RpcUnavailable(f"nodes disagree on block {number}, retrying")
             self._store_events(session, block, events)
             if number != last:
                 session.add(
@@ -202,7 +218,9 @@ class Indexer:
                         number=block.number, hash=block.hash, parent_hash=block.parent_hash
                     )
                 )
-        self._store_block(session, state, self._require_block(last))
+        # Reuse the header already checked against the logs: a second lookup may reach a node on
+        # another branch and store a hash the events were not filed under.
+        self._store_block(session, state, headers.get(last) or self._require_block(last))
         result.blocks += last - first + 1
         result.events += len(located)
 
@@ -212,9 +230,16 @@ class Indexer:
             raise RpcUnavailable(f"node has no block {number}")
         return block
 
-    def _roll_back(self, session: Session, state: IndexerState) -> None:
+    def _roll_back(self, session: Session, state: IndexerState, head: int) -> bool:
+        """Returns False when the stored tip turns out to be canonical after all.
+
+        That happens when the node switched branches between two lookups. Nothing is removed and
+        no reorg is recorded, because none of the stored data was wrong.
+        """
         old_tip = state.last_block
         ancestor = self._find_common_ancestor(session, old_tip)
+        if ancestor == old_tip:
+            return False
         depth = old_tip - ancestor
 
         removed = session.scalars(
@@ -224,6 +249,10 @@ class Indexer:
         ).all()
         session.execute(delete(IndexedBlock).where(IndexedBlock.number > ancestor))
         state.last_block = ancestor
+        # The highest head seen may have belonged to the abandoned branch, which can be longer
+        # than the one that won. Take this node's head as it is, even if lower: understating
+        # confirmations for a moment is safe, overstating them is not.
+        state.chain_head = head
         session.add(
             Reorg(
                 old_tip=old_tip,
@@ -239,23 +268,95 @@ class Indexer:
             ancestor,
             len(removed),
         )
+        return True
 
     def _find_common_ancestor(self, session: Session, tip: int) -> int:
-        # Blocks indexed in range mode are not all stored, so walk the stored ones only.
+        # Blocks indexed in range mode are not all stored, so walk the stored ones only. Nothing
+        # deeper than max_reorg_depth is ever compared, so only those rows are read, and _prune
+        # deletes the rest.
         for stored in session.scalars(
             select(IndexedBlock)
-            .where(IndexedBlock.number <= tip)
+            .where(
+                IndexedBlock.number <= tip,
+                IndexedBlock.number >= tip - self._max_reorg_depth,
+            )
             .order_by(IndexedBlock.number.desc())
         ):
-            if tip - stored.number > self._max_reorg_depth:
-                break
             canonical = self._chain.block(stored.number)
             if canonical is not None and canonical.hash == stored.hash:
                 return stored.number
-        else:
-            if tip - (self._start_block - 1) <= self._max_reorg_depth:
-                return self._start_block - 1
+        if tip - (self._start_block - 1) <= self._max_reorg_depth:
+            return self._start_block - 1
         raise DeepReorgError(f"no common ancestor within {self._max_reorg_depth} blocks of {tip}")
+
+
+class MainLoop:
+    """One pass of the indexer process at a time, so the loop can be driven step by step in tests.
+
+    The reconciliation check is a separate concern from indexing. If it fails, for example because
+    the node cannot serve contract state at an older block while the indexer catches up, that is
+    logged and counted and the check waits for its next slot. It never puts indexing into backoff.
+    """
+
+    def __init__(
+        self,
+        sessions: sessionmaker[Session],
+        indexer: Indexer,
+        chain: ChainReader,
+        poll_seconds: float,
+        reconcile_seconds: float,
+        confirmations: int,
+        start_block: int,
+        clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self._sessions = sessions
+        self._indexer = indexer
+        self._chain = chain
+        self._poll_seconds = poll_seconds
+        self._reconcile_seconds = reconcile_seconds
+        self._confirmations = confirmations
+        self._start_block = start_block
+        self._clock = clock
+        self._sleep = sleep
+        self._backoff = poll_seconds
+        self._next_reconcile = clock() + reconcile_seconds
+
+    def step(self) -> None:
+        try:
+            result = self._indexer.sync_once()
+        except RpcUnavailable as exc:
+            log.warning("%s, retrying in %.1fs", exc, self._backoff)
+            self._sleep(self._backoff)
+            self._backoff = min(self._backoff * 2, MAX_BACKOFF_SECONDS)
+            return
+        self._backoff = self._poll_seconds
+
+        if self._clock() >= self._next_reconcile:
+            self._reconcile()
+            self._next_reconcile = self._clock() + self._reconcile_seconds
+
+        if result.blocks or result.reorgs:
+            log.info(
+                "indexed %d blocks, %d events, %d reorgs",
+                result.blocks,
+                result.events,
+                result.reorgs,
+            )
+        else:
+            self._sleep(self._poll_seconds)
+
+    def _reconcile(self) -> None:
+        try:
+            reconcile(self._sessions, self._chain, self._confirmations, self._start_block)
+        except Exception as exc:  # Whatever went wrong, indexing must carry on.
+            RECONCILE_ERRORS.inc()
+            # Only the type: messages from the RPC layer can contain a provider URL and its key.
+            log.warning(
+                "reconciliation failed (%s), next try in %.0fs",
+                type(exc).__name__,
+                self._reconcile_seconds,
+            )
 
 
 def run_forever(
@@ -268,8 +369,9 @@ def run_forever(
     confirmations: int,
     start_block: int,
 ) -> None:
-    backoff = poll_seconds
-    next_reconcile = time.monotonic() + reconcile_seconds
+    loop = MainLoop(
+        sessions, indexer, chain, poll_seconds, reconcile_seconds, confirmations, start_block
+    )
     # The lock is held by this connection for the life of the process, so a second indexer
     # started by mistake exits instead of racing the first one.
     with engine.connect() as lock_connection:
@@ -282,29 +384,10 @@ def run_forever(
 
         while True:
             try:
-                result = indexer.sync_once()
-                if time.monotonic() >= next_reconcile:
-                    reconcile(sessions, chain, confirmations, start_block)
-                    next_reconcile = time.monotonic() + reconcile_seconds
+                loop.step()
             except DeepReorgError:
                 log.exception("stopping: operator action required")
                 raise
-            except RpcUnavailable as exc:
-                log.warning("%s, retrying in %.1fs", exc, backoff)
-                time.sleep(backoff)
-                backoff = min(backoff * 2, MAX_BACKOFF_SECONDS)
-                continue
-
-            backoff = poll_seconds
-            if result.blocks or result.reorgs:
-                log.info(
-                    "indexed %d blocks, %d events, %d reorgs",
-                    result.blocks,
-                    result.events,
-                    result.reorgs,
-                )
-            else:
-                time.sleep(poll_seconds)
 
 
 def main() -> None:

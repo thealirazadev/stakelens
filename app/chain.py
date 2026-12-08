@@ -5,6 +5,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from typing import Protocol, TypeVar
 
 import requests
@@ -63,7 +64,18 @@ VAULT_READ_ABI = [
 # Providers word this differently. Rate limits are excluded on purpose: they should fail over,
 # and a smaller range would not help.
 _RANGE_ERROR_HINTS = ("range", "too many", "more than", "limit exceeded", "exceeds")
-_NOT_RANGE_HINTS = ("rate", "compute unit", "capacity", "credits")
+_NOT_RANGE_HINTS = ("rate", "too many requests", "compute unit", "capacity", "credits")
+
+# Some providers report a rate limit as a JSON-RPC error rather than as HTTP 429.
+_RATE_LIMIT_HINTS = ("rate limit", "rate-limit", "too many requests", "compute unit", "credits")
+_RATE_LIMIT_CODES = (429,)
+
+# A node that answers with a JSON-RPC error is up. It just could not serve that request, say a
+# block it has not seen or state it has pruned. The call moves on to the next endpoint, but one
+# refusal is no reason to send all traffic elsewhere for a minute. A run of them is.
+REFUSALS_BEFORE_REST = 3
+# The most a provider's Retry-After can keep an endpoint out of use, in case it sends nonsense.
+MAX_RETRY_AFTER_SECONDS = 300.0
 
 
 class RpcUnavailable(RuntimeError):
@@ -116,7 +128,10 @@ class Endpoints:
     """Sends each call to the first healthy node, in the order configured.
 
     A failed endpoint is left alone for a while, then tried again so traffic returns to the
-    primary. RPC URLs usually contain an API key, so endpoints are only ever logged by position.
+    primary. Until then it is still tried as a last resort, unless it rate limited us and said
+    when to come back (Retry-After): calling it earlier would only extend the limit.
+
+    RPC URLs usually contain an API key, so endpoints are only ever logged by position.
     """
 
     def __init__(self, urls: list[str], retry_after_seconds: float = 60.0) -> None:
@@ -133,11 +148,14 @@ class Endpoints:
         ]
         self._retry_after = retry_after_seconds
         self._down_until = [0.0] * len(urls)
+        self._closed_until = [0.0] * len(urls)
+        self._refusals = [0] * len(urls)
 
     def call(self, fn: Callable[[Web3], T]) -> T:
         now = time.monotonic()
-        healthy = [i for i, until in enumerate(self._down_until) if until <= now]
-        resting = [i for i, until in enumerate(self._down_until) if until > now]
+        usable = [i for i, until in enumerate(self._closed_until) if until <= now]
+        healthy = [i for i in usable if self._down_until[i] <= now]
+        resting = [i for i in usable if self._down_until[i] > now]
 
         for position, index in enumerate(healthy + resting):
             try:
@@ -149,16 +167,76 @@ class Endpoints:
                 RangeTooLarge,
             ):
                 raise  # Real answers from a working node, not endpoint failures.
+            except Web3RPCError as exc:
+                self._refused(index, exc)
+                continue
             except (requests.RequestException, Web3Exception, ValueError) as exc:
-                RPC_ERRORS.labels(endpoint=str(index)).inc()
-                self._down_until[index] = time.monotonic() + self._retry_after
-                log.warning("rpc endpoint %d failed: %s", index, type(exc).__name__)
+                self._failed(index, exc)
                 continue
             if position > 0:
                 RPC_FAILOVERS.inc()
             self._down_until[index] = 0.0
+            self._refusals[index] = 0
             return result
+
+        if not usable:
+            raise RpcUnavailable(f"all {len(self.clients)} rpc endpoints asked us to wait")
         raise RpcUnavailable(f"all {len(self.clients)} rpc endpoints failed")
+
+    def _failed(self, index: int, exc: Exception) -> None:
+        """The endpoint could not be reached or answered with an HTTP error."""
+        RPC_ERRORS.labels(endpoint=str(index)).inc()
+        now = time.monotonic()
+        wait = retry_after(exc)
+        if wait is not None:
+            self._closed_until[index] = now + wait
+            self._down_until[index] = now + wait
+            log.warning(
+                "rpc endpoint %d failed: %s, not calling it for %.0fs",
+                index,
+                type(exc).__name__,
+                wait,
+            )
+            return
+        self._down_until[index] = now + self._retry_after
+        log.warning("rpc endpoint %d failed: %s", index, type(exc).__name__)
+
+    def _refused(self, index: int, exc: Web3RPCError) -> None:
+        """The endpoint is up but answered this request with a JSON-RPC error."""
+        RPC_ERRORS.labels(endpoint=str(index)).inc()
+        self._refusals[index] += 1
+        if is_rate_limit(exc) or self._refusals[index] >= REFUSALS_BEFORE_REST:
+            self._down_until[index] = time.monotonic() + self._retry_after
+        log.warning("rpc endpoint %d refused a call: %s", index, type(exc).__name__)
+
+
+def retry_after(exc: Exception) -> float | None:
+    """Seconds an HTTP error's Retry-After header asks us to wait, if it has a usable one."""
+    response = getattr(exc, "response", None)
+    if not isinstance(exc, requests.HTTPError) or response is None:
+        return None
+    value = (response.headers.get("Retry-After") or "").strip()
+    if not value:
+        return None
+    if value.isdigit():
+        seconds = float(value)
+    else:
+        try:
+            moment = parsedate_to_datetime(value)
+        except (TypeError, ValueError):
+            return None
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=UTC)
+        seconds = (moment - datetime.now(UTC)).total_seconds()
+    return min(max(seconds, 0.0), MAX_RETRY_AFTER_SECONDS)
+
+
+def is_rate_limit(exc: Web3RPCError) -> bool:
+    error = (exc.rpc_response or {}).get("error")
+    if isinstance(error, dict) and error.get("code") in _RATE_LIMIT_CODES:
+        return True
+    text = str(exc).lower()
+    return any(hint in text for hint in _RATE_LIMIT_HINTS)
 
 
 class Web3Chain:

@@ -20,6 +20,7 @@ from app.metrics import render_database_metrics
 
 log = logging.getLogger("stakelens.api")
 WEB_DIR = Path(__file__).parent / "web"
+MAX_BIGINT = 2**63 - 1
 
 
 class ChallengeRequest(BaseModel):
@@ -43,21 +44,36 @@ class AskRequest(BaseModel):
 class ShortCache:
     """Serves whole-table aggregates for a moment, since they only change when a block arrives.
 
-    The lock also means a burst of requests runs the query once rather than once each.
+    A burst of requests for one key runs the query once rather than once each: the first caller
+    computes while the others wait for its result. Each key has its own lock, so a slow query for
+    one key never holds up requests for another. The shared lock only guards the dictionaries and
+    is never held while computing.
     """
 
     def __init__(self, ttl_seconds: float) -> None:
         self._ttl = ttl_seconds
         self._lock = threading.Lock()
         self._entries: dict[str, tuple[float, object]] = {}
+        # One per key ever requested. The API's keys are a small fixed set (stats plus one per
+        # allowed limit), so this stays bounded.
+        self._key_locks: dict[str, threading.Lock] = {}
 
     def get(self, key: str, compute: Callable[[], object]) -> object:
         with self._lock:
             entry = self._entries.get(key)
             if entry is not None and time.monotonic() < entry[0]:
                 return entry[1]
+            key_lock = self._key_locks.setdefault(key, threading.Lock())
+
+        with key_lock:
+            # Another caller may have filled the entry while this one waited for the key.
+            with self._lock:
+                entry = self._entries.get(key)
+            if entry is not None and time.monotonic() < entry[0]:
+                return entry[1]
             value = compute()
-            self._entries[key] = (time.monotonic() + self._ttl, value)
+            with self._lock:
+                self._entries[key] = (time.monotonic() + self._ttl, value)
             return value
 
 
@@ -74,6 +90,19 @@ def _path_wallet(address: str) -> str:
         raise HTTPException(422, str(exc)) from exc
 
 
+def _cursor(value: str | None) -> tuple[int, int] | None:
+    if value is None:
+        return None
+    try:
+        block_number, log_index = queries.parse_event_cursor(value)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    # Both columns are BIGINT, so anything larger could only fail inside Postgres.
+    if block_number > MAX_BIGINT or log_index > MAX_BIGINT:
+        raise HTTPException(422, "cursor is out of range")
+    return block_number, log_index
+
+
 def create_app(
     settings: Settings | None = None,
     engine: Engine | None = None,
@@ -83,7 +112,9 @@ def create_app(
     engine = engine or make_engine(settings.database_url)
     sessions = make_session_factory(engine)
     if anthropic_client is None and settings.anthropic_api_key:
-        anthropic_client = anthropic.Anthropic(api_key=settings.anthropic_api_key)
+        anthropic_client = anthropic.Anthropic(
+            api_key=settings.anthropic_api_key, timeout=settings.assistant_timeout_seconds
+        )
 
     app = FastAPI(title="stakelens", version="0.1.0")
     cache = ShortCache(settings.aggregate_cache_seconds)
@@ -94,15 +125,27 @@ def create_app(
 
     Db = Annotated[Session, Depends(db)]
 
-    def signed_in_wallet(session: Db, authorization: Annotated[str | None, Header()] = None) -> str:
+    def signed_in_wallet(authorization: Annotated[str | None, Header()] = None) -> str:
         scheme, _, token = (authorization or "").partition(" ")
-        wallet = auth.wallet_for_token(session, token) if scheme.lower() == "bearer" else None
+        wallet = None
+        if scheme.lower() == "bearer":
+            # Its own short session: a request-scoped one would keep its connection checked out
+            # until the response is sent, including through the assistant's model calls.
+            with sessions() as session:
+                wallet = auth.wallet_for_token(session, token)
         if wallet is None:
             raise HTTPException(401, "sign in required")
         return wallet
 
     Wallet = Annotated[str, Depends(signed_in_wallet)]
     Limit = Annotated[int, Query(ge=1, le=200)]
+    Before = Annotated[
+        str | None,
+        Query(
+            max_length=40,
+            description="An event's `cursor`. Returns the events before it, for the next page.",
+        ),
+    ]
 
     @app.get("/", include_in_schema=False)
     def index() -> FileResponse:
@@ -125,8 +168,8 @@ def create_app(
         return cache.get("stats", lambda: queries.vault_stats(session, settings.confirmations))
 
     @app.get("/vault/events")
-    def vault_events(session: Db, limit: Limit = 50) -> list[dict]:
-        return queries.recent_events(session, settings.confirmations, limit)
+    def vault_events(session: Db, limit: Limit = 50, before: Before = None) -> list[dict]:
+        return queries.recent_events(session, settings.confirmations, limit, before=_cursor(before))
 
     @app.get("/vault/stakers")
     def vault_stakers(session: Db, limit: Limit = 10) -> list[dict]:
@@ -141,9 +184,15 @@ def create_app(
         return queries.wallet_position(session, _path_wallet(address), settings.confirmations)
 
     @app.get("/wallets/{address}/events")
-    def wallet_events(address: str, session: Db, limit: Limit = 50) -> list[dict]:
+    def wallet_events(
+        address: str, session: Db, limit: Limit = 50, before: Before = None
+    ) -> list[dict]:
         return queries.recent_events(
-            session, settings.confirmations, limit, wallet=_path_wallet(address)
+            session,
+            settings.confirmations,
+            limit,
+            wallet=_path_wallet(address),
+            before=_cursor(before),
         )
 
     @app.post("/auth/challenge")
@@ -171,28 +220,44 @@ def create_app(
         return queries.wallet_position(session, wallet, settings.confirmations)
 
     @app.post("/assistant/ask")
-    def assistant_ask(body: AskRequest, wallet: Wallet, session: Db) -> dict:
+    def assistant_ask(body: AskRequest, wallet: Wallet) -> dict:
         if anthropic_client is None:
             raise HTTPException(503, "assistant is not configured: ANTHROPIC_API_KEY is not set")
-        if assistant.calls_in_last_hour(session, wallet) >= settings.assistant_hourly_limit:
+        # The reservation and the usage record get their own transactions: the reservation must
+        # be visible to concurrent requests before the model is called, and the usage must be
+        # kept even when the request itself fails.
+        with sessions.begin() as booking:
+            call_id = assistant.reserve_call(
+                booking, wallet, settings.assistant_model, settings.assistant_hourly_limit
+            )
+        if call_id is None:
             raise HTTPException(429, "hourly question limit reached for this wallet")
+
+        answer = assistant.Answer(text="")
+        outcome = "failed"
         try:
-            answer = assistant.ask(
+            assistant.ask(
                 anthropic_client,
                 settings.assistant_model,
-                session,
+                sessions,
                 settings.confirmations,
                 wallet,
                 body.question,
+                answer,
             )
+            outcome = "answered"
         except anthropic.RateLimitError as exc:
             raise HTTPException(503, "the model is rate limited, try again shortly") from exc
+        except anthropic.APITimeoutError as exc:
+            raise HTTPException(504, "the model took too long to answer") from exc
         except (anthropic.APIStatusError, anthropic.APIConnectionError) as exc:
             log.warning("anthropic call failed: %s", exc)
             raise HTTPException(502, "the model could not be reached") from exc
         except assistant.AssistantError as exc:
             raise HTTPException(502, str(exc)) from exc
-        assistant.record_call(session, wallet, settings.assistant_model, answer)
+        finally:
+            with sessions.begin() as booking:
+                assistant.finish_call(booking, call_id, answer, outcome)
         return {"answer": answer.text, "tools_used": answer.tools_used}
 
     return app

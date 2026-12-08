@@ -34,11 +34,13 @@ StakingVault.sol  --events-->  indexer  --writes-->  Postgres  <--reads--  FastA
 
 **History is cheap, the head is careful.** Blocks too old to reorg are fetched in log ranges, and the range shrinks automatically to fit the provider's limit. Blocks near the head go one at a time. See [the numbers](docs/benchmarks.md).
 
+**A refusal is not an outage.** An endpoint that can't be reached or answers with an HTTP error is rested for a minute while traffic goes to the next one. A node that answers with a JSON-RPC error is up, for example asked for a block a reorg just removed or for state it has pruned, so only that call moves on. It is rested only after three refusals in a row, or at once for a rate limit. A provider that rate limits with `Retry-After` is not called again before then, even as a last resort.
+
 **RPC URLs are treated as secrets.** Provider URLs usually contain an API key, so endpoints are only logged by position. A test checks this.
 
-**The index is checked against the contract.** Balances are derived from events, so a missed event would otherwise go unnoticed. A background job compares totals and the largest wallets with the contract's state at the same confirmed block, and a mismatch raises an alert.
+**The index is checked against the contract.** Balances are derived from events, so a missed event would otherwise go unnoticed. A background job compares totals and the largest wallets with the contract's state at the same confirmed block, and a mismatch raises an alert. A check that can't run, for example because the node has no state for that block, is counted in `stakelens_reconcile_errors_total` and retried at the next interval without slowing indexing.
 
-**Transactions are saved before they are sent.** After a crash the worker rebroadcasts the same signed bytes, and retries and fee bumps reuse the nonce, so only one version can ever be mined. Repeating an idempotency key never sends twice. One transaction per sender is in flight until confirmed, which gives up throughput for much simpler ordering. The signing key lives only in the worker, behind an interface a KMS signer can implement.
+**Transactions are saved before they are sent.** After a crash the worker rebroadcasts the same signed bytes, and retries and fee bumps reuse the nonce, so only one version can ever be mined. Repeating an idempotency key never sends twice, and reusing one for a different transaction is refused rather than silently ignored. One transaction per sender is in flight until confirmed, which gives up throughput for much simpler ordering. The signing key lives only in the worker, behind an interface a KMS signer can implement.
 
 **Gas buffers are measured.** An estimate sees the current block, but a vault call that lands later can write up to three more storage slots. A percentage buffer failed on cheap calls, so the limit is 120% of the estimate plus a flat 70,000 gas, and a test checks the worst case for each action.
 
@@ -52,7 +54,7 @@ StakingVault.sol  --events-->  indexer  --writes-->  Postgres  <--reads--  FastA
 
 **The server writes the sign-in message.** It stores the exact text the wallet signs and recovers the signer from that copy, so no client-supplied message is ever parsed. A failed attempt still uses up the nonce. Anyone can ask for a challenge, so expired challenges and sessions are deleted as new ones are made and the tables only hold live rows.
 
-**The assistant doesn't do arithmetic.** Every figure comes from a tool backed by the same queries as the API. The tool loop is capped, questions are limited per wallet per hour, and token usage is recorded for each call.
+**The assistant doesn't do arithmetic.** Every figure comes from a tool backed by the same queries as the API. The tool loop is capped and each model request times out after `ASSISTANT_TIMEOUT_SECONDS`. Questions are limited per wallet per hour: a question claims its slot before the model is called, so concurrent requests can't overshoot the limit, and one that fails still counts. Token usage is recorded for every question, answered or not, and no database connection is held while the model works.
 
 **Principal is ring-fenced from rewards.** Rewards are paid only from tokens above `totalStaked`, so `unstake` still works if the reward pool runs dry. An invariant test checks that staked principal stays fully backed.
 
@@ -139,17 +141,19 @@ The assistant's tests run the real Anthropic SDK against a local stub. They chec
 |---|---|---|
 | `GET /health` | | Sync position |
 | `GET /vault/stats` | | Totals, stakers, indexer lag |
-| `GET /vault/events` | | Recent events with confirmation status |
+| `GET /vault/events` | | Events, newest first, with confirmation status. Pages with `before` |
 | `GET /vault/stakers` | | Largest stakes |
 | `GET /vault/reorgs` | | Reorgs handled |
 | `GET /vault/reconciliation` | | Latest check against the contract |
 | `GET /metrics` | | Prometheus metrics read from the database |
 | `GET /wallets/{address}/position` | | One wallet's balance |
-| `GET /wallets/{address}/events` | | One wallet's events |
+| `GET /wallets/{address}/events` | | One wallet's events. Pages with `before` |
 | `POST /auth/challenge` | | Get a message to sign |
 | `POST /auth/verify` | | Exchange a signature for a session token |
 | `GET /me/position` | Bearer | The signed-in wallet's balance |
 | `POST /assistant/ask` | Bearer | Ask a question |
+
+Event lists take `limit` (up to 200) and `before`. Each event has a `cursor`, its `block_number:log_index`; pass the last one as `before` for the next page. Paging follows chain position rather than an offset, so events indexed in the meantime don't shift a page or appear twice.
 
 Interactive docs are at `/docs` while the API is running.
 
