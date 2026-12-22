@@ -9,6 +9,10 @@
 - Sign-in deletes expired challenges when a new challenge is made, and expired sessions when a
   new session starts. Challenges are created without authentication, so before this the table
   grew with every request forever.
+- Those deletes use an index on `expires_at` (migration 0005). Without it each one scanned the
+  whole table, so a burst of challenge requests slowed down every later sign-in. A test now
+  checks that the migrations build exactly the schema the models describe, and that every
+  migration downgrades and upgrades again.
 
 ## 2026-11-09
 
