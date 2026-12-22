@@ -58,6 +58,21 @@ def transfer_calldata(to_address: str, amount: int) -> str:
     return contract.encode_abi("transfer", [Web3.to_checksum_address(to_address), amount])
 
 
+def positive_tokens(value: str) -> int:
+    """`--tokens` as a whole number above zero.
+
+    A negative amount used to crash with a traceback while the calldata was encoded, and
+    zero queued a transfer that moves nothing but still spends gas and a nonce.
+    """
+    try:
+        tokens = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{value!r} is not a whole number") from None
+    if tokens <= 0:
+        raise argparse.ArgumentTypeError("must be more than zero")
+    return tokens
+
+
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     parser = argparse.ArgumentParser(description=__doc__)
@@ -65,7 +80,7 @@ def main() -> None:
     commands.add_parser("run")
     commands.add_parser("list")
     fund = commands.add_parser("fund-rewards")
-    fund.add_argument("--tokens", type=int, required=True)
+    fund.add_argument("--tokens", type=positive_tokens, required=True)
     fund.add_argument("--key", required=True, help="repeating a key never sends twice")
     args = parser.parse_args()
 

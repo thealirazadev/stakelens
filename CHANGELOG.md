@@ -13,6 +13,9 @@
   whole table, so a burst of challenge requests slowed down every later sign-in. A test now
   checks that the migrations build exactly the schema the models describe, and that every
   migration downgrades and upgrades again.
+- `txworker fund-rewards --tokens` takes only a whole number above zero. A negative amount
+  crashed with a traceback while the transfer was encoded, and zero queued a transfer that
+  moved nothing but still used a nonce and gas.
 
 ## 2026-11-09
 
